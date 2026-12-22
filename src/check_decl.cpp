@@ -1358,11 +1358,12 @@ gb_internal void check_objc_methods(CheckerContext *ctx, Entity *e, AttributeCon
 	}
 }
 
-gb_internal void check_target_feature_attributes(AttributeContext &ac, Entity *entity, Type *type) {
+gb_internal bool check_target_feature_attributes_for_type(AttributeContext &ac, Token const &token, Type *type) {
 	GB_ASSERT(type->kind == Type_Proc);
 	TypeProc *pt = &type->Proc;
+	bool disabled = false;
 	if (ac.require_target_feature.len != 0 && ac.enable_target_feature.len != 0) {
-		error(entity->token, "A procedure cannot have both @(require_target_feature=\"...\") and @(enable_target_feature=\"...\")");
+		error(token, "A procedure cannot have both @(require_target_feature=\"...\") and @(enable_target_feature=\"...\")");
 	}
 
 	if (build_context.strict_target_features && ac.enable_target_feature.len != 0) {
@@ -1374,22 +1375,29 @@ gb_internal void check_target_feature_attributes(AttributeContext &ac, Entity *e
 		pt->require_target_feature = ac.require_target_feature;
 		String invalid;
 		if (!check_target_feature_is_valid_globally(ac.require_target_feature, &invalid)) {
-			error(entity->token, "Required target feature '%.*s' is not a valid target feature", LIT(invalid));
+			error(token, "Required target feature '%.*s' is not a valid target feature", LIT(invalid));
 		} else if (!check_target_feature_is_enabled(ac.require_target_feature, nullptr)) {
-			entity->flags |= EntityFlag_Disabled;
+			disabled = true;
 		}
 	} else if (ac.enable_target_feature.len != 0) {
 
 		// NOTE: disallow wasm, features on that arch are always global to the module.
 		if (is_arch_wasm()) {
-			error(entity->token, "@(enable_target_feature=\"...\") is not allowed on wasm, features for wasm must be declared globally");
+			error(token, "@(enable_target_feature=\"...\") is not allowed on wasm, features for wasm must be declared globally");
 		}
 
 		pt->enable_target_feature = ac.enable_target_feature;
 		String invalid;
 		if (!check_target_feature_is_valid_globally(ac.enable_target_feature, &invalid)) {
-			error(entity->token, "Procedure enabled target feature '%.*s' is not a valid target feature", LIT(invalid));
+			error(token, "Procedure enabled target feature '%.*s' is not a valid target feature", LIT(invalid));
 		}
+	}
+	return disabled;
+}
+
+gb_internal void check_target_feature_attributes(AttributeContext &ac, Entity *entity, Type *type) {
+	if (check_target_feature_attributes_for_type(ac, entity->token, type)) {
+		entity->flags |= EntityFlag_Disabled;
 	}
 }
 
@@ -1556,6 +1564,8 @@ gb_internal void check_proc_decl(CheckerContext *ctx, Entity *e, DeclInfo *d) {
 
 	TypeProc *pt = &proc_type->Proc;
 	AttributeContext ac = make_attribute_context(e->Procedure.link_prefix, e->Procedure.link_suffix);
+	bool is_unspecialized_poly = pt->is_polymorphic && !pt->is_poly_specialized;
+	ac.defer_target_feature_check = is_unspecialized_poly;
 
 	if (d != nullptr) {
 		check_decl_attributes(ctx, d->attributes, proc_decl_attribute, &ac);
@@ -1584,7 +1594,9 @@ gb_internal void check_proc_decl(CheckerContext *ctx, Entity *e, DeclInfo *d) {
 
 	check_objc_methods(ctx, e, ac);
 
-	check_target_feature_attributes(ac, e, proc_type);
+	if (!is_unspecialized_poly) {
+		check_target_feature_attributes(ac, e, proc_type);
+	}
 
 	switch (e->Procedure.optimization_mode) {
 	case ProcedureOptimizationMode_None:

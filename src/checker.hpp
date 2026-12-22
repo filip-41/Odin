@@ -144,8 +144,9 @@ struct AttributeContext {
 	bool    no_sanitize_address   : 1;
 	bool    no_sanitize_memory    : 1;
 	bool    no_sanitize_thread    : 1;
-	bool    rodata                : 1;
-	bool    ignore_duplicates     : 1;
+	bool    rodata                     : 1;
+	bool    ignore_duplicates          : 1;
+	bool    defer_target_feature_check : 1;
 	u32 optimization_mode; // ProcedureOptimizationMode
 	i64 foreign_import_priority_index;
 	String extra_linker_flags;
@@ -187,6 +188,7 @@ gb_internal gb_inline AttributeContext make_attribute_context(String link_prefix
 typedef DECL_ATTRIBUTE_PROC(DeclAttributeProc);
 
 gb_internal void check_decl_attributes(CheckerContext *c, Array<Ast *> const &attributes, DeclAttributeProc *proc, AttributeContext *ac);
+gb_internal bool check_target_feature_attributes_for_type(AttributeContext &ac, Token const &token, Type *type);
 
 #include "name_canonicalization.hpp"
 

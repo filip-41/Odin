@@ -990,6 +990,62 @@ gb_internal bool find_or_generate_polymorphic_procedure(CheckerContext *old_c, E
 		return false;
 	}
 
+	bool poly_disabled_by_target_feature = false;
+	{
+		AttributeContext tf_ac = {};
+		bool has_tf_attr = false;
+		CheckerContext attr_ctx = nctx;
+		attr_ctx.allow_polymorphic_types = false;
+		if (base_entity->file != nullptr) {
+			attr_ctx.file = base_entity->file;
+		}
+		if (base_entity->pkg != nullptr) {
+			attr_ctx.pkg = base_entity->pkg;
+		}
+		if (is_probe) {
+			begin_error_mute();
+		}
+		for_array(ai, old_decl->attributes) {
+			Ast *attr = old_decl->attributes[ai];
+			if (attr->kind != Ast_Attribute) continue;
+			for_array(aj, attr->Attribute.elems) {
+				Ast *elem = attr->Attribute.elems[aj];
+				if (elem->kind != Ast_FieldValue) continue;
+				AstFieldValue *fv = &elem->FieldValue;
+				String attr_name = {};
+				if (fv->field->kind == Ast_Ident) {
+					attr_name = fv->field->Ident.token.string;
+				} else if (fv->field->kind == Ast_Implicit) {
+					attr_name = fv->field->Implicit.string;
+				}
+				if (attr_name != "enable_target_feature" && attr_name != "require_target_feature") {
+					continue;
+				}
+				has_tf_attr = true;
+				Ast *val_clone = clone_ast(fv->value);
+				ExactValue ev = check_decl_attribute_value(&attr_ctx, val_clone);
+				if (ev.kind == ExactValue_String) {
+					if (attr_name == "enable_target_feature") {
+						tf_ac.enable_target_feature = ev.value_string;
+					} else {
+						tf_ac.require_target_feature = ev.value_string;
+					}
+				} else {
+					error(elem, "Expected a string value for '%.*s'", LIT(attr_name));
+				}
+			}
+		}
+		if (has_tf_attr) {
+			poly_disabled_by_target_feature = check_target_feature_attributes_for_type(tf_ac, base_entity->token, final_proc_type);
+		} else {
+			final_proc_type->Proc.enable_target_feature  = src->Proc.enable_target_feature;
+			final_proc_type->Proc.require_target_feature = src->Proc.require_target_feature;
+		}
+		if (is_probe) {
+			end_error_mute();
+		}
+	}
+
 	if (dst != nullptr) {
 		// NOTE: only the parameters are inferred from `dst`, so the specialization must still be
 		// assignable to it (e.g. `proc(^$T) -> T` must not become `proc(^i32) -> f32`)
@@ -1055,8 +1111,6 @@ gb_internal bool find_or_generate_polymorphic_procedure(CheckerContext *old_c, E
 	final_proc_type->Proc.diverging              = src->Proc.diverging;
 	final_proc_type->Proc.return_by_pointer      = src->Proc.return_by_pointer;
 	final_proc_type->Proc.optional_ok            = src->Proc.optional_ok;
-	final_proc_type->Proc.enable_target_feature  = src->Proc.enable_target_feature;
-	final_proc_type->Proc.require_target_feature = src->Proc.require_target_feature;
 
 
 	for (isize i = 0; i < operands.count; i++) {
@@ -1105,7 +1159,7 @@ gb_internal bool find_or_generate_polymorphic_procedure(CheckerContext *old_c, E
 	if (base_entity->flags & EntityFlag_Cold) {
 		entity->flags |= EntityFlag_Cold;
 	}
-	if (base_entity->flags & EntityFlag_Disabled) {
+	if ((base_entity->flags & EntityFlag_Disabled) || poly_disabled_by_target_feature) {
 		entity->flags |= EntityFlag_Disabled;
 	}
 	if (base_entity->flags & EntityFlag_NotExported) {

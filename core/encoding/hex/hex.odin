@@ -1,8 +1,10 @@
 // Encoding and decoding of hex-encoded binary, e.g. `0x23` -> `#`.
 package encoding_hex
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:io"
+import "core:simd"
 import "core:strings"
 
 /*
@@ -32,17 +34,7 @@ Returns:
 - err: An optional allocator error if one occurred, `.None` otherwise
 */
 encode :: proc(src: []byte, allocator := context.allocator, loc := #caller_location) -> (res: []byte, err: runtime.Allocator_Error) #optional_allocator_error {
-	if len(src) > max(int) / 2 {
-		return nil, .Out_Of_Memory
-	}
-	res = make([]byte, len(src) * 2, allocator, loc) or_return
-	#no_bounds_check for i, j := 0, 0; i < len(src); i += 1 {
-		v := src[i]
-		res[j]   = LOWER[v>>4]
-		res[j+1] = LOWER[v&0x0f]
-		j += 2
-	}
-	return
+	return encode_alloc(src, "0123456789abcdef", allocator, loc)
 }
 
 /*
@@ -56,7 +48,7 @@ Returns:
 - err: An `io.Error` if one occurred, `.None` otherwise
 */
 encode_into_writer :: proc(dst: io.Writer, src: []byte) -> (err: io.Error) {
-	return encode_into_writer_table(dst, src, LOWER)
+	return encode_into_writer_table(dst, src, "0123456789abcdef")
 }
 
 /*
@@ -74,17 +66,7 @@ Returns:
 - err: An optional allocator error if one occurred, `.None` otherwise
 */
 encode_upper :: proc(src: []byte, allocator := context.allocator, loc := #caller_location) -> (res: []byte, err: runtime.Allocator_Error) #optional_allocator_error {
-	if len(src) > max(int) / 2 {
-		return nil, .Out_Of_Memory
-	}
-	res = make([]byte, len(src) * 2, allocator, loc) or_return
-	#no_bounds_check for i, j := 0, 0; i < len(src); i += 1 {
-		v := src[i]
-		res[j]   = UPPER[v>>4]
-		res[j+1] = UPPER[v&0x0f]
-		j += 2
-	}
-	return
+	return encode_alloc(src, "0123456789ABCDEF", allocator, loc)
 }
 
 /*
@@ -98,7 +80,7 @@ Returns:
 - err: An `io.Error` if one occurred, `.None` otherwise
 */
 encode_upper_into_writer :: proc(dst: io.Writer, src: []byte) -> (err: io.Error) {
-	return encode_into_writer_table(dst, src, UPPER)
+	return encode_into_writer_table(dst, src, "0123456789ABCDEF")
 }
 
 /*
@@ -121,21 +103,11 @@ decode :: proc(src: []byte, allocator := context.allocator, loc := #caller_locat
 		return nil, .Invalid_Length
 	}
 
-	dst = make([]byte, len(src) / 2, allocator, loc) or_return
+	dst = runtime.mem_alloc_non_zeroed(len(src) / 2, 1, allocator, loc) or_return
 
-	#no_bounds_check for i, j := 0, 1; j < len(src); j += 2 {
-		p := src[j-1]
-		q := src[j]
-
-		a, a_ok := hex_digit(p)
-		b, b_ok := hex_digit(q)
-		if !a_ok || !b_ok {
-			delete(dst, allocator, loc)
-			return nil, .Invalid_Character
-		}
-
-		dst[i] = (a << 4) | b
-		i += 1
+	if !decode_bytes(dst, src) {
+		delete(dst, allocator, loc)
+		return nil, .Invalid_Character
 	}
 
 	return dst, nil
@@ -155,25 +127,10 @@ Returns:
   holds the bytes decoded from the pairs before the bad one.
 */
 decode_into_buffer :: proc(src: []byte, buf: []byte) -> (dst: []byte, ok: bool) #optional_ok {
-	if len(src) % 2 == 1 {
-		return
-	}
 	dst_len := len(src) / 2
-	if len(buf) < dst_len {
+	if len(src) % 2 == 1 || len(buf) < dst_len || !decode_bytes(buf[:dst_len], src) {
 		return
 	}
-
-	#no_bounds_check for i, j := 0, 1; j < len(src); j += 2 {
-		p := src[j-1]
-		q := src[j]
-
-		a := hex_digit(p) or_return
-		b := hex_digit(q) or_return
-
-		buf[i] = (a << 4) | b
-		i += 1
-	}
-
 	return buf[:dst_len], true
 }
 
@@ -203,47 +160,108 @@ decode_sequence :: proc(str: string) -> (res: byte, ok: bool) {
 	return upper << 4 | lower, true
 }
 
-@(private)
-LOWER := [16]byte {
-	'0', '1', '2', '3',
-	'4', '5', '6', '7',
-	'8', '9', 'a', 'b',
-	'c', 'd', 'e', 'f',
+@(private, rodata)
+HEX_NIBBLE := [256]u8 {
+	0..<'0' = 0xff, ':'..<'A' = 0xff, 'G'..<'a' = 0xff, 'g'..=0xff = 0xff,
+	'0' = 0, '1' = 1, '2' = 2, '3' = 3, '4' = 4,
+	'5' = 5, '6' = 6, '7' = 7, '8' = 8, '9' = 9,
+	'a' = 10, 'b' = 11, 'c' = 12, 'd' = 13, 'e' = 14, 'f' = 15,
+	'A' = 10, 'B' = 11, 'C' = 12, 'D' = 13, 'E' = 14, 'F' = 15,
 }
 
 @(private)
-UPPER := [16]byte {
-	'0', '1', '2', '3',
-	'4', '5', '6', '7',
-	'8', '9', 'A', 'B',
-	'C', 'D', 'E', 'F',
+encode_alloc :: proc(src: []byte, $TABLE: string, allocator := context.allocator, loc := #caller_location) -> (res: []byte, err: runtime.Allocator_Error) {
+	if len(src) > max(int) / 2 {
+		return nil, .Out_Of_Memory
+	}
+	res = runtime.mem_alloc_non_zeroed(len(src) * 2, 1, allocator, loc) or_return
+	encode_bytes(res, src, TABLE)
+	return
 }
 
 @(private)
-encode_into_writer_table :: proc(dst: io.Writer, src: []byte, table: [16]byte) -> (err: io.Error) {
-	buf: [256]byte
-	n := 0
-	for v in src {
-		buf[n]   = table[v>>4]
-		buf[n+1] = table[v&0x0f]
-		n += 2
-		if n == len(buf) {
-			io.write_full(dst, buf[:]) or_return
-			n = 0
+encode_bytes :: proc(dst, src: []byte, $TABLE: string) #no_bounds_check {
+	i, j := 0, 0
+	when simd.HAS_HARDWARE_SIMD {
+		ALPHA_OFF :: u8(TABLE[10] - '0' - 10)
+		sp := raw_data(src)
+		dp := raw_data(dst)
+		for ; i + 8 <= len(src); i += 8 {
+			raw := intrinsics.unaligned_load(cast(^u64)sp[i:])
+			v := transmute(simd.u8x16)[2]u64{raw, 0}
+			hi := simd.shr(v, 4)
+			lo := v & 0x0f
+			nibbles := simd.shuffle(hi, lo, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+			alpha := simd.lanes_gt(nibbles, simd.u8x16(9)) & simd.u8x16(ALPHA_OFF)
+			out := nibbles + simd.u8x16('0') + alpha
+			intrinsics.unaligned_store(cast(^simd.u8x16)dp[j:], out)
+			j += 16
 		}
 	}
-	if n > 0 {
-		io.write_full(dst, buf[:n]) or_return
+	table := TABLE
+	for ; i < len(src); i += 1 {
+		v := src[i]
+		dst[j]   = table[v>>4]
+		dst[j+1] = table[v&0x0f]
+		j += 2
+	}
+}
+
+@(private)
+decode_bytes :: proc(dst, src: []byte) -> bool #no_bounds_check {
+	i, j := 0, 0
+	when simd.HAS_HARDWARE_SIMD {
+		sp := raw_data(src)
+		dp := raw_data(dst)
+		for ; j + 16 <= len(src); j += 16 {
+			v := intrinsics.unaligned_load(cast(^simd.u8x16)sp[j:])
+			is_digit := simd.lanes_le(v - simd.u8x16('0'), simd.u8x16(9))
+			lower := v | simd.u8x16(0x20)
+			is_alpha := simd.lanes_le(lower - simd.u8x16('a'), simd.u8x16(5))
+			valid := is_digit | is_alpha
+			when ODIN_ARCH == .arm64 || ODIN_ARCH == .arm32 {
+				if simd.reduce_min(valid) == 0 {
+					break
+				}
+			} else {
+				if transmute(u16)simd.extract_msbs(valid) != 0xffff {
+					break
+				}
+			}
+			nib := (v & simd.u8x16(0x0f)) + simd.shr(v, 6) * simd.u8x16(9)
+			hi := simd.shuffle(nib, nib, 0, 2, 4, 6, 8, 10, 12, 14)
+			lo := simd.shuffle(nib, nib, 1, 3, 5, 7, 9, 11, 13, 15)
+			packed := simd.shl(hi, 4) | lo
+			intrinsics.unaligned_store(cast(^#simd[8]u8)dp[i:], packed)
+			i += 8
+		}
+	}
+	for ; j + 2 <= len(src); j += 2 {
+		a := HEX_NIBBLE[src[j]]
+		b := HEX_NIBBLE[src[j+1]]
+		if (a | b) & 0xf0 != 0 {
+			return false
+		}
+		dst[i] = (a << 4) | b
+		i += 1
+	}
+	return true
+}
+
+@(private)
+encode_into_writer_table :: proc(dst: io.Writer, src: []byte, $TABLE: string) -> (err: io.Error) {
+	buf: [256]byte = ---
+	for i := 0; i < len(src); {
+		chunk := min(len(src) - i, len(buf) / 2)
+		encode_bytes(buf[:chunk*2], src[i:i+chunk], TABLE)
+		io.write_full(dst, buf[:chunk*2]) or_return
+		i += chunk
 	}
 	return
 }
 
 @(private)
-hex_digit :: proc(char: byte) -> (u8, bool) {
-	switch char {
-	case '0' ..= '9': return char - '0', true
-	case 'a' ..= 'f': return char - 'a' + 10, true
-	case 'A' ..= 'F': return char - 'A' + 10, true
-	case:             return 0, false
-	}
+hex_digit :: proc(char: byte) -> (u8, bool) #no_bounds_check {
+	d := HEX_NIBBLE[char]
+	return d & 0x0f, d != 0xff
 }

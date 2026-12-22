@@ -21,6 +21,7 @@ package encoding_base64
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:bytes"
 import "core:io"
 
 @(rodata)
@@ -171,7 +172,7 @@ encode :: proc(data: []byte, ENC_TBL := ENC_TABLE, allocator := context.allocato
 		return
 	}
 
-	out := make([]byte, out_length, allocator) or_return
+	out := runtime.mem_alloc_non_zeroed(out_length, 1, allocator) or_return
 	encode_impl(out, data, ENC_TBL, options)
 
 	encoded = transmute(string)(out)
@@ -204,53 +205,32 @@ encode_into :: proc(w: io.Writer, data: []byte, ENC_TBL := ENC_TABLE, options :=
 }
 
 @(private)
-encode_impl :: proc(dst, data: []byte, ENC_TBL: [64]byte, options: Encode_Options) {
+encode_impl :: proc(dst, data: []byte, #by_ptr enc_tbl: [64]byte, options: Encode_Options) #no_bounds_check {
 	length := len(data)
-	buf := dst
-
-	// c0, c1, c2 are the group's input bytes; -1 marks a missing byte, which
-	// is how a partial (final) group is identified.
-	c0, c1, c2, block, write: int
-	for i := 0; i < length; i += 3 {
-		#no_bounds_check {
-			c0, c1, c2 = int(data[i]), -1, -1
-
-			if i + 1 < length { c1 = int(data[i + 1]) }
-			if i + 2 < length { c2 = int(data[i + 2]) }
-
-			// Pack the group into a 24-bit value, most significant input
-			// byte first; missing bytes contribute zero bits, as RFC 4648
-			// section 4 requires.
-			block = (c0 << 16) | (max(c1, 0) << 8) | max(c2, 0)
-
-			// Characters the final block carries once padding is dropped:
-			// four for a full group, two (one input byte) or three (two
-			// input bytes) for a partial one.
-			emit := 4
-			if c1 == -1 {
-				emit = 2
-			} else if c2 == -1 {
-				emit = 3
-			}
-
-			// Padded output still writes a full four-character block, with
-			// PADDING where the group ran out of input bytes.
-			write = emit
+	i, o := 0, 0
+	for ; i + 3 <= length; i += 3 {
+		block := (uint(data[i]) << 16) | (uint(data[i+1]) << 8) | uint(data[i+2])
+		dst[o+0] = enc_tbl[(block >> 18) & 63]
+		dst[o+1] = enc_tbl[(block >> 12) & 63]
+		dst[o+2] = enc_tbl[(block >> 6) & 63]
+		dst[o+3] = enc_tbl[block & 63]
+		o += 4
+	}
+	rem := length - i
+	if rem > 0 {
+		c0 := uint(data[i])
+		c1 := uint(data[i+1]) if rem == 2 else 0
+		block := (c0 << 16) | (c1 << 8)
+		dst[o+0] = enc_tbl[(block >> 18) & 63]
+		dst[o+1] = enc_tbl[(block >> 12) & 63]
+		if rem == 2 {
+			dst[o+2] = enc_tbl[(block >> 6) & 63]
 			if .No_Padding not_in options {
-				write = 4
+				dst[o+3] = PADDING
 			}
-
-			// The output characters, most significant six bits first;
-			// PADDING replaces the characters a partial group lacks.
-			buf[0] = ENC_TBL[block >> 18 & 63]
-			buf[1] = ENC_TBL[block >> 12 & 63]
-			if write > 2 {
-				buf[2] = c1 == -1 ? PADDING : ENC_TBL[block >> 6 & 63]
-				if write > 3 {
-					buf[3] = c2 == -1 ? PADDING : ENC_TBL[block & 63]
-				}
-			}
-			buf = buf[write:]
+		} else if .No_Padding not_in options {
+			dst[o+2] = PADDING
+			dst[o+3] = PADDING
 		}
 	}
 }
@@ -270,141 +250,60 @@ encoded_len :: proc(data: []byte, options := Encode_Options{}) -> int {
 }
 
 @(private)
-validate_strict_decode :: proc(data: string, dec_tbl: [256]i8, options: Decode_Options) -> Decode_Error {
-	if options == {} {
-		return .None
-	}
-
-	n := len(data)
-	if n == 0 {
-		return .None
-	}
-
-	si := n
-	pad: int
-	if .No_Padding in options {
-		for i in 0 ..< n {
-			if data[i] == PADDING {
-				return .Invalid_Padding
-			}
-		}
-	} else {
-		for si > 0 && data[si - 1] == PADDING {
-			si -= 1
-			pad += 1
-		}
-		for j in 0 ..< si {
-			if data[j] == PADDING {
-				// Interior padding, e.g. QQ=Q
-				return .Invalid_Padding
-			}
-		}
-	}
-
-	// `si` is the amount of meaningful data, excluding trailing padding.
-
-	// Number of non-padding characters in the last quantum (e.g. 2 for "QQ==", 3 for "QUI=").
-	rem := si % 4
-	if rem == 1 {
-		// "QUJDQ"  ||  "QUJDQ==="
-		//  -> unsalvageable (this is not just missing padding or non-canonical).
-		return .Malformed_Quantum
-	}
-
-	if .Strict in options {
-		if .No_Padding not_in options && !(.Optional_Padding in options && pad == 0) {
-			if n % 4 != 0 {
-				// "QQ"  ||  "QUI"
-				//  -> MUST be "QQ=="  ||  "QUI="
-				return .Invalid_Padding
-			}
-
-			switch rem {
-			case 0:
-				if pad != 0 {
-					// "QUJD="  ||  "QUJD=="
-					//  -> MUST be "QUJD"
-					return .Invalid_Padding
-				}
-			case 2:
-				if pad != 2 {
-					// "QQ"  ||  "QQ="
-					//  -> MUST be "QQ=="
-					return .Invalid_Padding
-				}
-			case 3:
-				if pad != 1 {
-					// "QUI"  ||  "QUI=="
-					//  -> MUST be "QUI="
-					return .Invalid_Padding
-				}
-			case:
-				unreachable()
-			}
-		}
-
-		switch rem {
-		case 2:
-			c := dec_tbl[data[si - 1]]
-			if c < 0 {
-				return .Invalid_Character
-			}
-			if (c & 0x0f) != 0 {
-				// In the last quantum, the second encoded character would decode into
-				// non-zero bits in the second decoded byte, which is beyond the decoded range.
-				return .Non_Canonical
-			}
-		case 3:
-			c := dec_tbl[data[si - 1]]
-			if c < 0 {
-				return .Invalid_Character
-			}
-			if (c & 0x03) != 0 {
-				// In the last quantum, the third encoded character would decode into
-				// non-zero bits in the third decoded byte, which is beyond the decoded range.
-				return .Non_Canonical
-			}
-		}
-	}
-
-	return .None
-}
-
-@(private)
 Decode_Info :: struct {
 	out_length: int,
 	trimmed_in: string,
 }
 
 @(private)
-decode_analyze :: proc(data: string, DEC_TBL := DEC_TABLE, options: Decode_Options) -> (info: Decode_Info, err: Decode_Error) {
-	err = validate_strict_decode(data, DEC_TBL, options)
-	if err != nil {
+decode_analyze :: proc(data: string, #by_ptr dec_tbl: [256]i8, options: Decode_Options) -> (info: Decode_Info, err: Decode_Error) {
+	n := len(data)
+	if n == 0 {
 		return
 	}
 
-	// Calculate trimmed input length based on stripped trailing padding.
-	length_in := len(data)
-	for length_in > 0 && data[length_in - 1] == PADDING {
-		length_in -= 1
+	si := n
+	pad := 0
+	if .No_Padding in options {
+		if bytes.index_byte(transmute([]u8)data, PADDING) >= 0 {
+			return {}, .Invalid_Padding
+		}
+	} else {
+		for si > 0 && data[si - 1] == PADDING {
+			si -= 1
+			pad += 1
+		}
+		if options != {} && bytes.index_byte(transmute([]u8)data[:si], PADDING) >= 0 {
+			// Interior padding, e.g. QQ=Q
+			return {}, .Invalid_Padding
+		}
 	}
 
-	quanta := length_in >> 2
-	rem_in := length_in & 3
-	rem_out: int
-	switch rem_in {
-	case 0:
-	case 1:
-		err = .Malformed_Quantum
-		return
-	case 2: rem_out = 1
-	case 3: rem_out = 2
-	case:   unreachable()
+	rem := si & 3
+	if rem == 1 {
+		return {}, .Malformed_Quantum
+	}
+
+	if .Strict in options {
+		if .No_Padding not_in options && !(.Optional_Padding in options && pad == 0) {
+			if n % 4 != 0 || pad != (4 - rem) & 3 {
+				return {}, .Invalid_Padding
+			}
+		}
+		if rem != 0 {
+			c := dec_tbl[data[si - 1]]
+			if c < 0 {
+				return {}, .Invalid_Character
+			}
+			if c & (0x0f if rem == 2 else 0x03) != 0 {
+				return {}, .Non_Canonical
+			}
+		}
 	}
 
 	info = {
-		out_length = quanta * 3 + rem_out,
-		trimmed_in = data[:length_in],
+		out_length = (si >> 2) * 3 + max(rem - 1, 0),
+		trimmed_in = data[:si],
 	}
 	return
 }
@@ -417,7 +316,7 @@ decode :: proc(data: string, DEC_TBL := DEC_TABLE, allocator := context.allocato
 	}
 
 	buf: []byte
-	if buf, err = make([]byte, decode_info.out_length, allocator); err != nil {
+	if buf, err = runtime.mem_alloc_non_zeroed(decode_info.out_length, 1, allocator); err != nil {
 		return
 	}
 
@@ -456,7 +355,18 @@ decode_into :: proc(w: io.Writer, data: string, DEC_TBL := DEC_TABLE, options :=
 }
 
 @(private)
-decode_impl :: proc(dst: []byte, data: string, DEC_TBL: [256]i8) -> ([]byte, Decode_Error) {
+decode_chunk_error :: proc(chunk: string, #by_ptr dec_tbl: [256]i8) -> Decode_Error {
+	for i in 0..<len(chunk) {
+		c := chunk[i]
+		if c != PADDING && dec_tbl[c] & ~i8(0x3f) != 0 {
+			return .Invalid_Character
+		}
+	}
+	return .Invalid_Padding
+}
+
+@(private)
+decode_impl :: proc(dst: []byte, data: string, #by_ptr DEC_TBL: [256]i8) -> ([]byte, Decode_Error) {
 	dst_cursor: int
 
 	// Note: decode_analyze handles removing padding.
@@ -473,17 +383,7 @@ decode_impl :: proc(dst: []byte, data: string, DEC_TBL: [256]i8) -> ([]byte, Dec
 			d3 = DEC_TBL[data[i + 3]]
 
 			if intrinsics.unlikely((d0 | d1 | d2 | d3) & ~i8(0x3f) != 0) {
-				// To be consistent with validate_strict_decode, this will return
-				// Invalid_Padding if the input string contains invalid padding
-				// characters, but would otherwise be valid.
-				if (data[i + 0] == PADDING || d0 & ~i8(0x3f) == 0) &&
-				   (data[i + 1] == PADDING || d1 & ~i8(0x3f) == 0) &&
-				   (data[i + 2] == PADDING || d2 & ~i8(0x3f) == 0) &&
-				   (data[i + 3] == PADDING || d3 & ~i8(0x3f) == 0) {
-					return nil, .Invalid_Padding
-				} else {
-					return nil, .Invalid_Character
-				}
+				return nil, decode_chunk_error(data[i:i + 4], DEC_TBL)
 			}
 
 			c0, c1, c2, c3 = int(d0), int(d1), int(d2), int(d3)
@@ -507,32 +407,16 @@ decode_impl :: proc(dst: []byte, data: string, DEC_TBL: [256]i8) -> ([]byte, Dec
 			d2 = DEC_TBL[data[i + 2]] if rest_in >= 3 else 0
 
 			if intrinsics.unlikely((d0 | d1 | d2) & ~i8(0x3f) != 0) {
-				// To be consistent with validate_strict_decode, this will return
-				// Invalid_Padding if the input string contains invalid padding
-				// characters, but would otherwise be valid.
-				if (               (data[i + 0] == PADDING || d0 & ~i8(0x3f) == 0)) &&
-				   (               (data[i + 1] == PADDING || d1 & ~i8(0x3f) == 0)) &&
-				   (rest_in < 3 || (data[i + 2] == PADDING || d2 & ~i8(0x3f) == 0)) {
-					return nil, .Invalid_Padding
-				} else {
-					return nil, .Invalid_Character
-				}
+				return nil, decode_chunk_error(data[i:], DEC_TBL)
 			}
 
 			c0, c1, c2 = int(d0), int(d1), int(d2)
 
-			b0 = (c0 << 2) | (c1 >> 4)
-			b1 = (c1 << 4) | (c2 >> 2)
-
-			switch rest_in {
-			case 2:
-				dst[dst_cursor + 0] = byte(b0)
-				dst_cursor += 1
-			case 3:
-				dst[dst_cursor + 0] = byte(b0)
-				dst[dst_cursor + 1] = byte(b1)
-				dst_cursor += 2
+			dst[dst_cursor] = byte((c0 << 2) | (c1 >> 4))
+			if rest_in == 3 {
+				dst[dst_cursor + 1] = byte((c1 << 4) | (c2 >> 2))
 			}
+			dst_cursor += rest_in - 1
 		}
 	}
 

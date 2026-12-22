@@ -134,51 +134,61 @@ write_map :: proc(w: io.Writer, m: Map) -> (n: int, err: Error) {
 
 @(private)
 _load_map :: proc(src: string, options: Options) -> (m: Map, err: runtime.Allocator_Error) {
-	unquote :: proc(val: string) -> (string, runtime.Allocator_Error) {
+	unquote_view :: proc(val: string) -> (s: string, allocated: bool, err: runtime.Allocator_Error) {
 		if len(val) >= 2 && val[0] == '\'' && val[len(val)-1] == '\'' && strings.index_byte(val[1:len(val)-1], '\'') < 0 {
-			return strings.clone(val[1:len(val)-1])
+			return val[1:len(val)-1], false, nil
 		}
 		if len(val) > 0 && val[0] == '"' {
-			v, allocated, err := strconv.unquote_string(val)
-			if alloc_err, is_alloc_err := err.(runtime.Allocator_Error); is_alloc_err {
-				return "", alloc_err
+			v, alloc, uerr := strconv.unquote_string(val)
+			if alloc_err, is_alloc_err := uerr.(runtime.Allocator_Error); is_alloc_err {
+				return "", false, alloc_err
 			}
-			if err != nil {
-				return strings.clone(val)
+			if uerr == nil {
+				return v, alloc, nil
 			}
-			if allocated {
-				return v, nil
-			}
-			return strings.clone(v)
 		}
-		return strings.clone(val)
+		return val, false, nil
+	}
+
+	unquote :: proc(val: string) -> (res: string, err: runtime.Allocator_Error) {
+		v, alloc := unquote_view(val) or_return
+		if alloc {
+			return v, nil
+		}
+		return strings.clone(v)
 	}
 
 	it := iterator_from_string(src, options)
+	pairs: ^map[string]string
 
 	for {
 		key, value, is_section, ok := _iterate(&it)
 		if !ok {
 			break
 		}
-		if is_section && !options.keep_empty_sections {
+		if is_section {
+			if options.keep_empty_sections {
+				pairs = _section_entry(&m, it.section) or_return
+			} else {
+				pairs = nil
+			}
 			continue
 		}
-		pairs := _section_entry(&m, it.section) or_return
-		if is_section {
-			continue
+		if pairs == nil {
+			pairs = _section_entry(&m, it.section) or_return
 		}
 
 		// store key-value pair
-		new_key := unquote(key) or_return
+		new_key: string
 		if options.key_lower_case {
-			lower: string
-			lower, err = strings.to_lower(new_key)
-			delete(new_key)
+			raw_key, alloc := unquote_view(key) or_return
+			new_key, err = strings.to_lower(raw_key)
+			if alloc { delete(raw_key) }
 			if err != nil {
 				return
 			}
-			new_key = lower
+		} else {
+			new_key = unquote(key) or_return
 		}
 		new_value, value_err := unquote(value)
 		if value_err != nil {
@@ -203,6 +213,28 @@ _load_map :: proc(src: string, options: Options) -> (m: Map, err: runtime.Alloca
 }
 
 @(private)
+_find_unquoted_equal :: proc(line: string) -> int #no_bounds_check {
+	first_eq := -1
+	for i := 0; i < len(line); i += 1 {
+		switch line[i] {
+		case ' ':
+			if i + 1 < len(line) && line[i+1] == '=' {
+				return i + 1
+			}
+		case '=':
+			if first_eq < 0 {
+				first_eq = i
+			}
+		case '"', '\'':
+			if first_eq >= 0 { return first_eq }
+			j := strings.index_byte(line[i+1:], '=')
+			return i + 1 + j if j >= 0 else -1
+		}
+	}
+	return first_eq
+}
+
+@(private)
 _iterate :: proc(it: ^Iterator) -> (key, value: string, is_section: bool, ok: bool) {
 	for line_ in strings.split_lines_iterator(&it._src) {
 		line := strings.trim_space(line_)
@@ -213,13 +245,8 @@ _iterate :: proc(it: ^Iterator) -> (key, value: string, is_section: bool, ok: bo
 
 		if line[0] == '[' {
 			end_idx := strings.index_byte(line, ']')
-			if end_idx < 0 {
-				end_idx = len(line)
-			}
-			it.section = strings.trim_space(line[1:end_idx])
-			is_section = true
-			ok = true
-			return
+			it.section = strings.trim_space(line[1:end_idx if end_idx >= 0 else len(line)])
+			return "", "", true, true
 		}
 
 		if it.options.comment != "" && strings.has_prefix(line, it.options.comment) {
@@ -228,22 +255,13 @@ _iterate :: proc(it: ^Iterator) -> (key, value: string, is_section: bool, ok: bo
 
 		equal := _quoted_key_end(line)
 		if equal < 0 {
-			equal = strings.index(line, " =") // check for things keys that `ctrl+= = zoom_in`
-			quote := strings.index_any(line, `"'`)
-			if equal < 0 || quote >= 0 && quote < equal {
-				equal = strings.index_byte(line, '=')
-				if equal < 0 {
-					continue
-				}
-			} else {
-				equal += 1
-			}
+			equal = _find_unquoted_equal(line)
+		}
+		if equal < 0 {
+			continue
 		}
 
-		key = strings.trim_space(line[:equal])
-		value = strings.trim_space(line[equal+1:])
-		ok = true
-		return
+		return strings.trim_space(line[:equal]), strings.trim_space(line[equal+1:]), false, true
 	}
 
 	it.section = ""

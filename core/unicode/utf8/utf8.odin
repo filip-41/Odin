@@ -1,8 +1,10 @@
 // Procedures and constants to support text-encoding in the `UTF-8` character encoding.
 package utf8
 
+import "base:intrinsics"
 @(require) import "base:runtime"
 
+import "core:simd"
 import "core:unicode"
 
 RUNE_ERROR        :: unicode.RUNE_ERROR
@@ -43,6 +45,7 @@ HICB :: 0b1011_1111
 
 Accept_Range :: struct {lo, hi: u8}
 
+@(rodata)
 accept_ranges := [5]Accept_Range{
 	{0x80, 0xbf},
 	{0xa0, 0xbf},
@@ -51,6 +54,7 @@ accept_ranges := [5]Accept_Range{
 	{0x80, 0x8f},
 }
 
+@(rodata)
 accept_sizes :=  [256]u8{
 	0x00..=0x7f = 0xf0, // ascii,    size 1
 	0x80..=0xc1 = 0xf1, // invalid,  size 1
@@ -149,6 +153,9 @@ decode_rune_in_bytes :: proc "contextless" (s: []u8) -> (rune, int) #no_bounds_c
 		return RUNE_ERROR, 0
 	}
 	#no_bounds_check s0 := s[0]
+	if s0 < RUNE_SELF {
+		return rune(s0), 1
+	}
 	x := accept_sizes[s0]
 	if x >= 0xF0 {
 		mask := rune(x) << 31 >> 31 // NOTE(bill): Create 0x0000 or 0xffff.
@@ -315,43 +322,89 @@ rune_offset :: proc "contextless" (s: string, pos: int, start: int = 0) -> int {
 
 @(require_results)
 valid_rune :: proc "contextless" (r: rune) -> bool {
-	if r < 0 {
-		return false
-	} else if SURROGATE_MIN <= r && r <= SURROGATE_MAX {
-		return false
-	} else if r > MAX_RUNE {
-		return false
+	return 0 <= r && r <= MAX_RUNE && !(SURROGATE_MIN <= r && r <= SURROGATE_MAX)
+}
+
+@(private)
+is_ascii_vec :: #force_inline proc "contextless" (v: simd.u8x16) -> bool {
+	when ODIN_ARCH == .arm64 || ODIN_ARCH == .arm32 {
+		return simd.reduce_max(v) < RUNE_SELF
+	} else {
+		return transmute(u16)simd.extract_msbs(v) == 0
 	}
-	return true
+}
+
+@(private)
+ascii_run :: #force_inline proc "contextless" (s: []u8, start: int) -> int #no_bounds_check {
+	n := len(s)
+	i := start
+	p := raw_data(s)
+	if i + 8 <= n {
+		w := u64(intrinsics.unaligned_load(cast(^u64le)p[i:]))
+		if m := w & 0x8080_8080_8080_8080; m != 0 {
+			return int(intrinsics.count_trailing_zeros(m) >> 3)
+		}
+		i += 8
+		when simd.HAS_HARDWARE_SIMD {
+			for ; i + 64 <= n; i += 64 {
+				v0 := intrinsics.unaligned_load(cast(^simd.u8x16)p[i:])
+				v1 := intrinsics.unaligned_load(cast(^simd.u8x16)p[i+16:])
+				v2 := intrinsics.unaligned_load(cast(^simd.u8x16)p[i+32:])
+				v3 := intrinsics.unaligned_load(cast(^simd.u8x16)p[i+48:])
+				if !is_ascii_vec(simd.bit_or(simd.bit_or(v0, v1), simd.bit_or(v2, v3))) {
+					break
+				}
+			}
+			for ; i + 16 <= n; i += 16 {
+				if !is_ascii_vec(intrinsics.unaligned_load(cast(^simd.u8x16)p[i:])) {
+					break
+				}
+			}
+		}
+		for ; i + 8 <= n; i += 8 {
+			w = u64(intrinsics.unaligned_load(cast(^u64le)p[i:]))
+			if m := w & 0x8080_8080_8080_8080; m != 0 {
+				return i - start + int(intrinsics.count_trailing_zeros(m) >> 3)
+			}
+		}
+	}
+	for ; i < n && s[i] < RUNE_SELF; i += 1 {}
+	return i - start
+}
+
+@(private)
+non_ascii_rune_size :: #force_inline proc "contextless" (s: []u8, i: int) -> int #no_bounds_check {
+	x := accept_sizes[s[i]]
+	if x == 0xf1 {
+		return 0
+	}
+	size := int(x & 7)
+	if i+size > len(s) {
+		return 0
+	}
+	ar := accept_ranges[x>>4]
+	if b := s[i+1]; b < ar.lo || ar.hi < b {
+		return 0
+	}
+	if size >= 3 && (s[i+2] < 0x80 || 0xbf < s[i+2]) {
+		return 0
+	}
+	if size == 4 && (s[i+3] < 0x80 || 0xbf < s[i+3]) {
+		return 0
+	}
+	return size
 }
 
 @(require_results)
 valid_string :: proc "contextless" (s: string) -> bool #no_bounds_check {
-	n := len(s)
-	for i := 0; i < n; {
-		si := s[i]
-		if si < RUNE_SELF { // ascii
-			i += 1
+	b := transmute([]u8)s
+	for i := 0; i < len(b); {
+		if b[i] < RUNE_SELF {
+			i += ascii_run(b, i)
 			continue
 		}
-		x := accept_sizes[si]
-		if x == 0xf1 {
-			return false
-		}
-		size := int(x & 7)
-		if i+size > n {
-			return false
-		}
-		ar := accept_ranges[x>>4]
-		if b := s[i+1]; b < ar.lo || ar.hi < b {
-			return false
-		} else if size == 2 {
-			// Okay
-		} else if c := s[i+2]; c < 0x80 || 0xbf < c {
-			return false
-		} else if size == 3 {
-			// Okay
-		} else if d := s[i+3]; d < 0x80 || 0xbf < d {
+		size := non_ascii_rune_size(b, i)
+		if size == 0 {
 			return false
 		}
 		i += size
@@ -376,38 +429,15 @@ rune_count_in_string :: #force_inline proc(s: string) -> int {
 @(require_results)
 rune_count_in_bytes :: proc "contextless" (s: []u8) -> int #no_bounds_check {
 	count := 0
-	n := len(s)
-
-	for i := 0; i < n; {
-		defer count += 1
-		si := s[i]
-		if si < RUNE_SELF { // ascii
-			i += 1
+	for i := 0; i < len(s); {
+		if s[i] < RUNE_SELF {
+			run := ascii_run(s, i)
+			i += run
+			count += run
 			continue
 		}
-		x := accept_sizes[si]
-		if x == 0xf1 {
-			i += 1
-			continue
-		}
-		size := int(x & 7)
-		if i+size > n {
-			i += 1
-			continue
-		}
-		ar := accept_ranges[x>>4]
-		if b := s[i+1]; b < ar.lo || ar.hi < b {
-			size = 1
-		} else if size == 2 {
-			// Okay
-		} else if c := s[i+2]; c < 0x80 || 0xbf < c {
-			size = 1
-		} else if size == 3 {
-			// Okay
-		} else if d := s[i+3]; d < 0x80 || 0xbf < d {
-			size = 1
-		}
-		i += size
+		i += max(1, non_ascii_rune_size(s, i))
+		count += 1
 	}
 	return count
 }

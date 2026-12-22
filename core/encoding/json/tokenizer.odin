@@ -119,13 +119,14 @@ plain_run_end :: proc "contextless" (s: string, i: int, quote: byte) -> int #no_
 	HIGHS :: 0x8080_8080_8080_8080
 
 	i := i
+	q_mask := ONES * u64(quote)
 	for i+8 <= len(s) {
-		x := intrinsics.unaligned_load((^u64)(raw_data(s[i:])))
-		q := x ~ ONES*u64(quote)
+		x := u64(intrinsics.unaligned_load((^u64le)(raw_data(s[i:]))))
+		q := x ~ q_mask
 		b := x ~ ONES*'\\'
 
-		if ((x - ONES*' ') & ~x | (q - ONES) & ~q | (b - ONES) & ~b | x) & HIGHS != 0 {
-			break
+		if found := ((x - ONES*' ') | (q - ONES) | (b - ONES) | x) & HIGHS; found != 0 {
+			return i + int(intrinsics.count_trailing_zeros(found) >> 3)
 		}
 		i += 8
 	}

@@ -2289,7 +2289,7 @@ gb_internal lbValue lb_emit_mul_add(lbProcedure *p, lbValue a, lbValue b, lbValu
 		switch (build_context.metrics.arch) {
 		case TargetArch_amd64:
 			// NOTE: using the intrinsic when not supported causes slow codegen (See #2928).
-			if (type_size_of(t) == 2 || !check_target_feature_is_enabled(str_lit("fma"), nullptr)) {
+			if (type_size_of(t) == 2 || !lb_proc_has_target_feature(p, str_lit("fma"))) {
 				is_possible = false;
 			}
 			break;
@@ -3739,6 +3739,33 @@ gb_internal bool lb_x86_features_need_evex512(String features) {
 #else
 	return false;
 #endif
+}
+
+gb_internal bool lb_proc_has_target_feature(lbProcedure *p, String const &feature) {
+	bool enabled = check_target_feature_is_enabled(feature, nullptr);
+	if (p != nullptr && p->type != nullptr && p->type->kind == Type_Proc) {
+		auto apply_list = [&](String const &list) {
+			String_Iterator it = {list, 0};
+			String str = {};
+			while (string_split_iterator_next(&it, ',', &str)) {
+				bool want = true;
+				if (string_starts_with(str, '+') || string_starts_with(str, '-')) {
+					want = str[0] == '+';
+					str = substring(str, 1, str.len);
+				}
+				if (str == feature) {
+					enabled = want;
+				}
+			}
+		};
+		if (p->type->Proc.require_target_feature.len != 0) {
+			apply_list(p->type->Proc.require_target_feature);
+		}
+		if (p->type->Proc.enable_target_feature.len != 0) {
+			apply_list(p->type->Proc.enable_target_feature);
+		}
+	}
+	return enabled;
 }
 
 gb_internal void lb_add_target_features_to_proc(lbModule *m, LLVMValueRef proc_value, String const &features) {

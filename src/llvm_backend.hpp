@@ -664,6 +664,7 @@ gb_internal void lb_emit_increment(lbProcedure *p, lbValue addr);
 gb_internal lbValue lb_emit_select(lbProcedure *p, lbValue cond, lbValue x, lbValue y);
 
 gb_internal lbValue lb_emit_mul_add(lbProcedure *p, lbValue a, lbValue b, lbValue c, Type *t);
+gb_internal bool    lb_proc_has_target_feature(lbProcedure *p, String const &feature);
 
 gb_internal void lb_fill_slice(lbProcedure *p, lbAddr const &slice, lbValue base_elem, lbValue len);
 

@@ -3630,33 +3630,21 @@ gb_internal lbValue lb_build_builtin_simd_proc(lbProcedure *p, Ast *expr, TypeAn
 			if (use_hardware_runtime_swizzle && intrinsic_name != nullptr) {
 				// Use dedicated hardware swizzle instruction
 
-				// Check if required target features are enabled
+				// Check if required target features are enabled globally or on the enclosing procedure
 				bool features_enabled = true;
 				if (build_context.metrics.arch == TargetArch_amd64 || build_context.metrics.arch == TargetArch_i386) {
-					// x86/x86-64 feature checking
+					bool has_avx512bw = lb_proc_has_target_feature(p, str_lit("avx512bw"));
+					bool has_avx2     = has_avx512bw || lb_proc_has_target_feature(p, str_lit("avx2"));
+					bool has_ssse3    = has_avx2 || lb_proc_has_target_feature(p, str_lit("ssse3"));
 					if (count == 16) {
-						// SSE/SSSE3 for 128-bit vectors
-						if (!check_target_feature_is_enabled(str_lit("ssse3"), nullptr)) {
-							features_enabled = false;
-						}
+						features_enabled = has_ssse3;
 					} else if (count == 32) {
-						// AVX2 requires ssse3 + avx2 features
-						if (!check_target_feature_is_enabled(str_lit("ssse3"), nullptr) ||
-							!check_target_feature_is_enabled(str_lit("avx2"), nullptr)) {
-							features_enabled = false;
-						}
+						features_enabled = has_avx2;
 					} else if (count == 64) {
-						// AVX512 requires ssse3 + avx2 + avx512f + avx512bw features
-						if (!check_target_feature_is_enabled(str_lit("ssse3"), nullptr) ||
-							!check_target_feature_is_enabled(str_lit("avx2"), nullptr) ||
-							!check_target_feature_is_enabled(str_lit("avx512f"), nullptr) ||
-							!check_target_feature_is_enabled(str_lit("avx512bw"), nullptr)) {
-							features_enabled = false;
-						}
+						features_enabled = has_avx512bw;
 					}
 				} else if (build_context.metrics.arch == TargetArch_arm64 || build_context.metrics.arch == TargetArch_arm32) {
-					// ARM/ARM64 feature checking - NEON is required for all table/swizzle ops
-					if (!check_target_feature_is_enabled(str_lit("neon"), nullptr)) {
+					if (!lb_proc_has_target_feature(p, str_lit("neon"))) {
 						features_enabled = false;
 					}
 				}
@@ -4005,14 +3993,16 @@ gb_internal lbValue lb_build_builtin_simd_proc(lbProcedure *p, Ast *expr, TypeAn
 					default_width = 4;
 
 					if (count >= 8) {
-						if (check_target_feature_is_enabled(str_lit("avx"), nullptr)) {
+						if (lb_proc_has_target_feature(p, str_lit("avx")) ||
+						    lb_proc_has_target_feature(p, str_lit("avx2")) ||
+						    lb_proc_has_target_feature(p, str_lit("avx512f"))) {
 							intrinsic_name = "llvm.x86.avx.rcp.ps.256";
 							default_width = 8;
 						}
 					}
 
 					if (count >= 16) {
-						if (check_target_feature_is_enabled(str_lit("avx512vl"), nullptr)) {
+						if (lb_proc_has_target_feature(p, str_lit("avx512vl"))) {
 							features_to_enable = str_lit("+avx512f,+evex512");
 							min_legal_vector_width = str_lit("512");
 
@@ -4081,13 +4071,15 @@ gb_internal lbValue lb_build_builtin_simd_proc(lbProcedure *p, Ast *expr, TypeAn
 					default_width = 4;
 
 					if (count >= 8) {
-						if (check_target_feature_is_enabled(str_lit("avx"), nullptr)) {
+						if (lb_proc_has_target_feature(p, str_lit("avx")) ||
+						    lb_proc_has_target_feature(p, str_lit("avx2")) ||
+						    lb_proc_has_target_feature(p, str_lit("avx512f"))) {
 							intrinsic_name = "llvm.x86.avx.rsqrt.ps.256";
 							default_width = 8;
 						}
 					}
 					if (count >= 16) {
-						if (check_target_feature_is_enabled(str_lit("avx512vl"), nullptr)) {
+						if (lb_proc_has_target_feature(p, str_lit("avx512vl"))) {
 							features_to_enable = str_lit("+avx512f,+evex512");
 							min_legal_vector_width = str_lit("512");
 

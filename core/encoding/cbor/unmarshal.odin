@@ -196,43 +196,31 @@ _unmarshal_scalar :: #force_no_inline proc(d: Decoder, v: any, ti: ^reflect.Type
 		return
 
 	case .Other:
-		switch add {
+		#partial switch add {
 		case .False, .True:
 			if !_assign_bool(v, add == .True) { return _unsupported(v, hdr) }
 
 		case .Nil, .Undefined:
 			mem.zero(v.data, ti.size)
 
-		case .Two_Bytes:
-			decoded := _decode_f16(r) or_return
-			if !_assign_float(v, decoded) { return _unsupported(v, hdr) }
-
-		case .Four_Bytes:
-			decoded := _decode_f32(r) or_return
-			if !_assign_float(v, decoded) { return _unsupported(v, hdr) }
-
-		case .Eight_Bytes:
-			decoded := _decode_f64(r) or_return
-			if !_assign_float(v, decoded) { return _unsupported(v, hdr) }
+		case .Two_Bytes, .Four_Bytes, .Eight_Bytes:
+			ok: bool
+			#partial switch add {
+			case .Two_Bytes:   ok = _assign_float(v, _decode_f16(r) or_return)
+			case .Four_Bytes:  ok = _assign_float(v, _decode_f32(r) or_return)
+			case .Eight_Bytes: ok = _assign_float(v, _decode_f64(r) or_return)
+			}
+			if !ok { return _unsupported(v, hdr) }
 
 		case .Break:
 			return .Break
 
-		case .One_Byte:
-			decoded := err_conv(_decode_simple(r)) or_return
-
-			// NOTE: Because this is a special type and not to be treated as a general integer,
-			// We only put the value of it in fields that are explicitly of type `Simple`.
-			switch &dst in v {
-			case Simple: dst = decoded
-			case:        return _unsupported(v, hdr)
-			}
-
 		case:
-			decoded := err_conv(_decode_tiny_simple(add)) or_return
+			decoded := err_conv(_decode_simple(r)) or_return if add == .One_Byte else err_conv(_decode_tiny_simple(add)) or_return
+			// Only store a CBOR simple value into an explicit `Simple` field.
 			switch &dst in v {
 			case Simple: dst = decoded
-			case:        return _unsupported(v, hdr, add)
+			case:        return _unsupported(v, hdr) if add == .One_Byte else _unsupported(v, hdr, add)
 			}
 		}
 	}
@@ -267,57 +255,38 @@ _unmarshal_bytes :: proc(d: Decoder, v: any, ti: ^reflect.Type_Info, hdr: Header
 		if t.encoding != .UTF_8 { break }
 		return _unmarshal_text(d, v, t, .Bytes, add, loc)
 
-	case ^reflect.Type_Info_Slice:
-		elem_base := reflect.type_info_base(t.elem)
+	case ^reflect.Type_Info_Slice, ^reflect.Type_Info_Dynamic_Array:
+		s, is_slice := ti.variant.(^reflect.Type_Info_Slice)
+		elem := s.elem if is_slice else ti.variant.(^reflect.Type_Info_Dynamic_Array).elem
+		if reflect.type_info_base(elem).id != byte { return _unsupported(v, hdr) }
 
-		if elem_base.id != byte { return _unsupported(v, hdr) }
-
-		bytes := err_conv(_decode_bytes(d, add, allocator=context.allocator, loc=loc)) or_return
-		raw   := (^mem.Raw_Slice)(v.data)
-		raw^   = transmute(mem.Raw_Slice)bytes
+		b := err_conv(_decode_bytes(d, add, allocator=context.allocator, loc=loc)) or_return
+		if is_slice {
+			(^mem.Raw_Slice)(v.data)^ = transmute(mem.Raw_Slice)b
+		} else {
+			(^mem.Raw_Dynamic_Array)(v.data)^ = {raw_data(b), len(b), len(b), context.allocator}
+		}
 		return
 
-	case ^reflect.Type_Info_Dynamic_Array:
-		elem_base := reflect.type_info_base(t.elem)
+	case ^reflect.Type_Info_Array, ^reflect.Type_Info_Fixed_Capacity_Dynamic_Array:
+		elem: ^reflect.Type_Info
+		cap_len: int
+		len_ptr: ^int
+		if a, ok := ti.variant.(^reflect.Type_Info_Array); ok {
+			elem, cap_len = a.elem, a.count
+		} else {
+			f := ti.variant.(^reflect.Type_Info_Fixed_Capacity_Dynamic_Array)
+			elem, cap_len, len_ptr = f.elem, f.capacity, (^int)(uintptr(v.data) + f.len_offset)
+		}
+		if reflect.type_info_base(elem).id != byte { return _unsupported(v, hdr) }
 
-		if elem_base.id != byte { return _unsupported(v, hdr) }
+		b := err_conv(_decode_bytes(d, add, allocator=context.temp_allocator)) or_return
+		defer delete(b, context.temp_allocator)
+		if len(b) > cap_len { return _unsupported(v, hdr) }
 
-		bytes         := err_conv(_decode_bytes(d, add, allocator=context.allocator, loc=loc)) or_return
-		raw           := (^mem.Raw_Dynamic_Array)(v.data)
-		raw.data       = raw_data(bytes)
-		raw.len        = len(bytes)
-		raw.cap        = len(bytes)
-		raw.allocator  = context.allocator
-		return
-
-	case ^reflect.Type_Info_Array:
-		elem_base := reflect.type_info_base(t.elem)
-
-		if elem_base.id != byte { return _unsupported(v, hdr) }
-
-		bytes := err_conv(_decode_bytes(d, add, allocator=context.temp_allocator)) or_return
-		defer delete(bytes, context.temp_allocator)
-
-		if len(bytes) > t.count { return _unsupported(v, hdr) }
-
-		// Copy into array type, delete original.
 		mem.zero(v.data, ti.size)
-		copy(([^]byte)(v.data)[:t.count], bytes)
-		return
-
-	case ^reflect.Type_Info_Fixed_Capacity_Dynamic_Array:
-		elem_base := reflect.type_info_base(t.elem)
-
-		if elem_base.id != byte { return _unsupported(v, hdr) }
-
-		bytes := err_conv(_decode_bytes(d, add, allocator=context.temp_allocator)) or_return
-		defer delete(bytes, context.temp_allocator)
-
-		if len(bytes) > t.capacity { return _unsupported(v, hdr) }
-
-		// Copy into array type, delete original.
-		mem.zero(v.data, ti.size)
-		(^int)(uintptr(v.data) + t.len_offset)^ = copy(([^]byte)(v.data)[:t.capacity], bytes)
+		n := copy(([^]byte)(v.data)[:cap_len], b)
+		if len_ptr != nil { len_ptr^ = n }
 		return
 	}
 
@@ -499,8 +468,9 @@ _unmarshal_struct :: #force_no_inline proc(d: Decoder, v: any, ti: ^reflect.Type
 	length, _ := err_conv(_decode_len_container(d, add)) or_return
 	fields := reflect.struct_fields_zipped(ti.id)
 
-	seen := make([]bool, len(fields), context.temp_allocator) or_return
-	defer delete(seen, context.temp_allocator)
+	seen_stack: [64]bool
+	seen := seen_stack[:len(fields)] if len(fields) <= len(seen_stack) else (make([]bool, len(fields), context.temp_allocator) or_return)
+	defer if len(fields) > len(seen_stack) { delete(seen, context.temp_allocator) }
 
 	for idx := 0; length == -1 || idx < length; idx += 1 {
 		key_hdr := _decode_header(r) or_return
@@ -511,16 +481,32 @@ _unmarshal_struct :: #force_no_inline proc(d: Decoder, v: any, ti: ^reflect.Type
 		if key_maj != .Text && key_maj != .Bytes {
 			return _unsupported(v, key_hdr)
 		}
-		key := string(err_conv(_decode_bytes(d, key_add, key_maj, context.temp_allocator, loc)) or_return)
-		defer delete(key, context.temp_allocator)
+
+		key_buf: [256]byte = ---
+		key: string
+		key_alloc := false
+		if key_add <= .One_Byte {
+			key_n, _ := err_conv(_decode_len_str(d, key_add)) or_return
+			if key_n > 0 {
+				io.read_full(r, key_buf[:key_n]) or_return
+			}
+			key = string(key_buf[:key_n])
+		} else {
+			key = string(err_conv(_decode_bytes(d, key_add, key_maj, context.temp_allocator, loc)) or_return)
+			key_alloc = true
+		}
+		defer if key_alloc { delete(key, context.temp_allocator) }
 
 		// Find matching field.
 		use_field_idx := -1
 		{
 			for field, field_idx in fields {
-				tag_value := string(reflect.struct_tag_get(field.tag, "cbor"))
-				if tag_value == "-" {
-					continue
+				tag_value: string
+				if len(field.tag) > 0 {
+					tag_value = string(reflect.struct_tag_get(field.tag, "cbor"))
+					if tag_value == "-" {
+						continue
+					}
 				}
 
 				if key == tag_value {
@@ -543,7 +529,7 @@ _unmarshal_struct :: #force_no_inline proc(d: Decoder, v: any, ti: ^reflect.Type
 
 			// Skips unused map entries.
 			if use_field_idx < 0 {
-				_skip_value(d, depth + 1, loc) or_return
+				_skip_value(d, depth + 1) or_return
 				continue
 			}
 		}
@@ -597,7 +583,7 @@ _unmarshal_map_entries :: #force_no_inline proc(d: Decoder, v: any, t: ^reflect.
 			if .Allow_Duplicate_Fields not_in d.flags {
 				return .Multiple_Use_Field
 			}
-			_skip_value(d, depth + 1, loc) or_return
+			_skip_value(d, depth + 1) or_return
 			continue
 		}
 
@@ -633,10 +619,70 @@ _unmarshal_map_entries :: #force_no_inline proc(d: Decoder, v: any, t: ^reflect.
 	return
 }
 
-_skip_value :: proc(d: Decoder, depth: int, loc := #caller_location) -> Unmarshal_Error {
-	val := err_conv(_decode_from_decoder(d, nil, depth, context.temp_allocator, loc)) or_return
-	destroy(val, context.temp_allocator)
+_skip_bytes_n :: proc(r: io.Reader, n: int) -> Unmarshal_Error {
+	discard: [256]byte = ---
+	for rem := n; rem > 0; {
+		chunk := min(rem, len(discard))
+		if _, rerr := io.read_full(r, discard[:chunk]); rerr != nil {
+			return .Unexpected_EOF if rerr == .EOF && rem < n else Unmarshal_Error(rerr)
+		}
+		rem -= chunk
+	}
 	return nil
+}
+
+_skip_value :: proc(d: Decoder, depth: int, hdr: Maybe(Header) = nil) -> Unmarshal_Error {
+	r := d.reader
+	h := hdr.? or_else (_decode_header(r) or_return)
+	maj, add := _header_split(h)
+
+	switch maj {
+	case .Unsigned, .Negative:
+		_ = err_conv(_decode_uint_as_u64(r, add)) or_return
+		return nil
+	case .Bytes, .Text:
+		n, _ := err_conv(_decode_len_str(d, add)) or_return
+		if n >= 0 {
+			return _skip_bytes_n(r, n)
+		}
+		for {
+			sub_maj, sub_add := _header_split(_decode_header(r) or_return)
+			if sub_maj == .Other {
+				return nil if sub_add == .Break else .Bad_Argument
+			}
+			if sub_maj != maj { return .Bad_Major }
+			sub_n, _ := err_conv(_decode_len_str(d, sub_add)) or_return
+			if sub_n < 0 { return .Nested_Indefinite_Length }
+			_skip_bytes_n(r, sub_n) or_return
+		}
+	case .Array, .Map:
+		if depth >= MAX_DEPTH { return .Max_Depth_Exceeded }
+		n, _ := err_conv(_decode_len_container(d, add)) or_return
+		for i := 0; n < 0 || i < n; i += 1 {
+			sub_hdr := _decode_header(r) or_return
+			if n < 0 && sub_hdr == .Break { return nil }
+			_skip_value(d, depth + 1, sub_hdr) or_return
+			if maj == .Map {
+				_skip_value(d, depth + 1) or_return
+			}
+		}
+		return nil
+	case .Tag:
+		if depth >= MAX_DEPTH { return .Max_Depth_Exceeded }
+		_ = err_conv(_decode_uint_as_u64(r, add)) or_return
+		return _skip_value(d, depth + 1)
+	case .Other:
+		#partial switch h {
+		case .False, .True, .Nil, .Undefined: return nil
+		case .Break:  return .Break
+		case .Simple: _ = err_conv(_decode_simple(r)) or_return; return nil
+		case .F16:    return _skip_bytes_n(r, 2)
+		case .F32:    return _skip_bytes_n(r, 4)
+		case .F64:    return _skip_bytes_n(r, 8)
+		case:         _ = err_conv(_decode_tiny_simple(add)) or_return; return nil
+		}
+	}
+	return .Bad_Major
 }
 
 _destroy_key :: proc(key: any) {

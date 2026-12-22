@@ -192,15 +192,11 @@ read_all :: proc(r: ^Reader, allocator := context.allocator) -> ([][]string, Err
 // n is the number of bytes it consumed: the rest of the input is input[n:].
 @(require_results)
 read_from_string :: proc(input: string, record_allocator := context.allocator, buffer_allocator := context.allocator) -> (record: []string, n: int, err: Error) {
-	ir: strings.Reader
-	strings.reader_init(&ir, input)
-	input_reader, _ := io.to_reader(strings.reader_to_stream(&ir))
-
 	r: Reader
-	reader_init(&r, input_reader, buffer_allocator)
+	reader_init_with_string(&r, input, buffer_allocator)
 	defer reader_destroy(&r)
 	record, err = read(&r, record_allocator)
-	n = len(input) - strings.reader_length(&ir) - bufio.reader_buffered(&r.r)
+	n = len(input) - strings.reader_length(&r.sr) - bufio.reader_buffered(&r.r)
 	return
 }
 
@@ -208,12 +204,8 @@ read_from_string :: proc(input: string, record_allocator := context.allocator, b
 // read_all_from_string reads all the records from the provided input.
 @(require_results)
 read_all_from_string :: proc(input: string, records_allocator := context.allocator, buffer_allocator := context.allocator) -> ([][]string, Error) {
-	ir: strings.Reader
-	strings.reader_init(&ir, input)
-	input_reader, _ := io.to_reader(strings.reader_to_stream(&ir))
-
 	r: Reader
-	reader_init(&r, input_reader, buffer_allocator)
+	reader_init_with_string(&r, input, buffer_allocator)
 	defer reader_destroy(&r)
 	return read_all(&r, records_allocator)
 }
@@ -309,7 +301,38 @@ _read_record :: proc(r: ^Reader, dst: ^[dynamic]string, allocator := context.all
 	clear(&r.record_buffer)
 	clear(&r.field_indices)
 
-	parse_field: for {
+	// Fast path for unquoted ASCII-delimited rows when leading space is preserved.
+	fast_unquoted := false
+	fast_line: []byte
+	if r.comma < utf8.RUNE_SELF && !r.trim_leading_space {
+		trimmed := line[:len(line) - length_newline(line)]
+		delim := byte(r.comma)
+		has_quote := false
+		#no_bounds_check for i := 0; i < len(trimmed); i += 1 {
+			c := trimmed[i]
+			if c == '"' {
+				has_quote = true
+				break
+			}
+			if c == delim {
+				append(&r.field_indices, i)
+			}
+		}
+		if !has_quote {
+			append(&r.field_indices, len(trimmed))
+			if r.reuse_record_buffer {
+				append(&r.record_buffer, ..trimmed)
+				fast_line = r.record_buffer[:]
+			} else {
+				fast_line = trimmed
+			}
+			fast_unquoted = true
+		} else {
+			clear(&r.field_indices)
+		}
+	}
+
+	parse_field: for !fast_unquoted {
 		if r.trim_leading_space {
 			line = bytes.trim_left_space(line)
 		}
@@ -409,7 +432,7 @@ _read_record :: proc(r: ^Reader, dst: ^[dynamic]string, allocator := context.all
 
 	context.allocator = allocator
 	dst := dst
-	str := string(r.record_buffer[:])
+	str := string(fast_line) if fast_unquoted else string(r.record_buffer[:])
 	if dst == nil {
 		// use local variable
 		dst = &([dynamic]string){}
@@ -417,13 +440,14 @@ _read_record :: proc(r: ^Reader, dst: ^[dynamic]string, allocator := context.all
 	clear(dst)
 	resize(dst, len(r.field_indices))
 	pre_idx: int
+	sep := 1 if fast_unquoted else 0
 	for idx, i in r.field_indices {
 		field := str[pre_idx:idx]
 		if !r.reuse_record_buffer {
 			field = strings.clone(field)
 		}
 		dst[i] = field
-		pre_idx = idx
+		pre_idx = idx + sep
 	}
 
 	if r.fields_per_record > 0 {

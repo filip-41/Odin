@@ -1,15 +1,14 @@
 package encoding_json
 
+import "base:intrinsics"
 import "core:mem"
 import "core:math"
-import "core:math/bits"
 import "base:runtime"
 import "core:strconv"
 import "core:strings"
 import "core:reflect"
 import "core:io"
 import "core:slice"
-import "core:unicode"
 import "core:unicode/utf8"
 import "core:unicode/utf16"
 
@@ -246,9 +245,6 @@ _marshal_to_writer :: proc(w: io.Writer, v: any, opt: ^Marshal_Options) -> (err:
 		write_float(w, i, bit_size, opt) or_return
 		io.write_byte(w, ']')            or_return
 
-	case ^runtime.Type_Info_Quaternion:
-		return .Unsupported_Type
-
 	case ^runtime.Type_Info_String:
 		switch s in a {
 		case string:  write_quoted_json_string(w, s)         or_return
@@ -270,9 +266,6 @@ _marshal_to_writer :: proc(w: io.Writer, v: any, opt: ^Marshal_Options) -> (err:
 	case ^runtime.Type_Info_Any:
 		return _marshal_to_writer(w, (^any)(v.data)^, opt)
 
-	case ^runtime.Type_Info_Type_Id:
-		return .Unsupported_Type
-
 	case ^runtime.Type_Info_Pointer:
 		if v.id == typeid_of(Null) {
 			io.write_string(w, "null") or_return
@@ -280,35 +273,19 @@ _marshal_to_writer :: proc(w: io.Writer, v: any, opt: ^Marshal_Options) -> (err:
 			return .Unsupported_Type
 		}
 
-	case ^runtime.Type_Info_Multi_Pointer:
-		return .Unsupported_Type
-
-	case ^runtime.Type_Info_Soa_Pointer:
-		return .Unsupported_Type
-
-	case ^runtime.Type_Info_Procedure:
-		return .Unsupported_Type
-
-	case ^runtime.Type_Info_Parameters:
-		return .Unsupported_Type
-
-	case ^runtime.Type_Info_Simd_Vector:
-		return .Unsupported_Type
-
-	case ^runtime.Type_Info_Matrix:
-		return .Unsupported_Type
-
-	case ^runtime.Type_Info_Bit_Field:
+	case ^runtime.Type_Info_Quaternion,
+	     ^runtime.Type_Info_Type_Id,
+	     ^runtime.Type_Info_Multi_Pointer,
+	     ^runtime.Type_Info_Soa_Pointer,
+	     ^runtime.Type_Info_Procedure,
+	     ^runtime.Type_Info_Parameters,
+	     ^runtime.Type_Info_Simd_Vector,
+	     ^runtime.Type_Info_Matrix,
+	     ^runtime.Type_Info_Bit_Field:
 		return .Unsupported_Type
 
 	case ^runtime.Type_Info_Array:
-		opt_write_start(w, opt, '[') or_return
-		for i in 0..<info.count {
-			opt_write_iteration(w, opt, i == 0) or_return
-			data := uintptr(v.data) + uintptr(i*info.elem_size)
-			_marshal_to_writer(w, any{rawptr(data), info.elem.id}, opt) or_return
-		}
-		opt_write_end(w, opt, ']') or_return
+		return marshal_elements(w, v.data, info.elem.id, info.elem_size, info.count, opt)
 
 	case ^runtime.Type_Info_Enumerated_Array:
 		index_type := reflect.type_info_base(info.index)
@@ -330,34 +307,16 @@ _marshal_to_writer :: proc(w: io.Writer, v: any, opt: ^Marshal_Options) -> (err:
 		opt_write_end(w, opt, '}') or_return
 
 	case ^runtime.Type_Info_Dynamic_Array:
-		opt_write_start(w, opt, '[') or_return
 		array := cast(^mem.Raw_Dynamic_Array)v.data
-		for i in 0..<array.len {
-			opt_write_iteration(w, opt, i == 0) or_return
-			data := uintptr(array.data) + uintptr(i*info.elem_size)
-			_marshal_to_writer(w, any{rawptr(data), info.elem.id}, opt) or_return
-		}
-		opt_write_end(w, opt, ']') or_return
+		return marshal_elements(w, array.data, info.elem.id, info.elem_size, array.len, opt)
 
 	case ^runtime.Type_Info_Fixed_Capacity_Dynamic_Array:
-		opt_write_start(w, opt, '[') or_return
-		len := (^int)(uintptr(v.data) + info.len_offset)^
-		for i in 0..<len {
-			opt_write_iteration(w, opt, i == 0) or_return
-			data := uintptr(v.data) + uintptr(i*info.elem_size)
-			_marshal_to_writer(w, any{rawptr(data), info.elem.id}, opt) or_return
-		}
-		opt_write_end(w, opt, ']') or_return
+		length := (^int)(uintptr(v.data) + info.len_offset)^
+		return marshal_elements(w, v.data, info.elem.id, info.elem_size, length, opt)
 
 	case ^runtime.Type_Info_Slice:
-		opt_write_start(w, opt, '[') or_return
-		slice := cast(^mem.Raw_Slice)v.data
-		for i in 0..<slice.len {
-			opt_write_iteration(w, opt, i == 0) or_return
-			data := uintptr(slice.data) + uintptr(i*info.elem_size)
-			_marshal_to_writer(w, any{rawptr(data), info.elem.id}, opt) or_return
-		}
-		opt_write_end(w, opt, ']') or_return
+		s := cast(^mem.Raw_Slice)v.data
+		return marshal_elements(w, s.data, info.elem.id, info.elem_size, s.len, opt)
 
 	case ^runtime.Type_Info_Map:
 		m := (^mem.Raw_Map)(v.data)
@@ -518,17 +477,22 @@ _marshal_to_writer :: proc(w: io.Writer, v: any, opt: ^Marshal_Options) -> (err:
 			}
 			for name, i in info.names[:info.field_count] {
 				omitempty := false
-
-				json_name, extra := json_name_from_tag_value(reflect.struct_tag_get(reflect.Struct_Tag(info.tags[i]), "json"))
+				tag := info.tags[i]
+				json_name, extra: string
+				if len(tag) > 0 {
+					json_name, extra = json_name_from_tag_value(reflect.struct_tag_get(reflect.Struct_Tag(tag), "json"))
+				}
 
 				if json_name == "-" || (json_name == "" && name == "_" && .Using not_in info.field_flags[i]) {
 					continue
 				}
 
-				for flag in strings.split_iterator(&extra, ",") {
-					switch flag {
-					case "omitempty":
-						omitempty = true
+				if len(extra) > 0 {
+					for flag in strings.split_iterator(&extra, ",") {
+						switch flag {
+						case "omitempty":
+							omitempty = true
+						}
 					}
 				}
 
@@ -541,17 +505,18 @@ _marshal_to_writer :: proc(w: io.Writer, v: any, opt: ^Marshal_Options) -> (err:
 				}
 
 				// Marshal the fields of 'using _: T' fields directly into the parent struct
-				_, is_struct := runtime.type_info_base(info.types[i]).variant.(^runtime.Type_Info_Struct)
-				if json_name == "" && is_struct && .Using in info.field_flags[i] && name == "_" {
-					marshal_struct_fields(w, the_value, opt, first_iteration) or_return
-					continue
+				if json_name == "" && .Using in info.field_flags[i] && name == "_" {
+					if _, is_struct := runtime.type_info_base(info.types[i]).variant.(^runtime.Type_Info_Struct); is_struct {
+						marshal_struct_fields(w, the_value, opt, first_iteration) or_return
+						continue
+					}
 				}
 
 				opt_write_iteration(w, opt, first_iteration^) or_return
 				first_iteration^ = false
 
-				if opt.pretty {
-					comment := reflect.struct_tag_get(reflect.Struct_Tag(info.tags[i]), "jsoncomment")
+				if opt.pretty && opt.spec != .JSON && len(tag) > 0 {
+					comment := reflect.struct_tag_get(reflect.Struct_Tag(tag), "jsoncomment")
 					opt_write_comment(w, opt, &comment) or_return
 				}
 
@@ -616,62 +581,31 @@ _marshal_to_writer :: proc(w: io.Writer, v: any, opt: ^Marshal_Options) -> (err:
 		write_integer(w, any{v.data, runtime.type_info_base(info.base).id}, opt) or_return
 
 	case ^runtime.Type_Info_Bit_Set:
-		is_bit_set_different_endian_to_platform :: proc(ti: ^runtime.Type_Info) -> bool {
-			if ti == nil {
-				return false
-			}
-			t := runtime.type_info_base(ti)
-			#partial switch info in t.variant {
-			case ^runtime.Type_Info_Integer:
-				switch info.endianness {
-				case .Platform: return false
-				case .Little:   return ODIN_ENDIAN != .Little
-				case .Big:      return ODIN_ENDIAN != .Big
-				}
-			}
-			return false
-		}
-
+		swap := reflect.bit_set_is_big_endian(v) != (ODIN_ENDIAN == .Big)
 		bit_data: u128
-		bit_size := u64(8*ti.size)
-
-		do_byte_swap := is_bit_set_different_endian_to_platform(info.underlying)
-
-		switch bit_size {
+		switch ti.size {
 		case  0: bit_data = 0
-		case  8:
-			x := (^u8)(v.data)^
-			bit_data = u128(x)
-		case 16:
-			x := (^u16)(v.data)^
-			if do_byte_swap {
-				x = bits.byte_swap(x)
-			}
-			bit_data = u128(x)
-		case 32:
-			x := (^u32)(v.data)^
-			if do_byte_swap {
-				x = bits.byte_swap(x)
-			}
-			bit_data = u128(x)
-		case 64:
-			x := (^u64)(v.data)^
-			if do_byte_swap {
-				x = bits.byte_swap(x)
-			}
-			bit_data = u128(x)
-		case 128:
-			x := (^u128)(v.data)^
-			if do_byte_swap {
-				x = bits.byte_swap(x)
-			}
-			bit_data = x
+		case  1: bit_data = u128((^u8)(v.data)^)
+		case  2: x := (^u16)(v.data)^;  bit_data = u128(intrinsics.byte_swap(x) if swap else x)
+		case  4: x := (^u32)(v.data)^;  bit_data = u128(intrinsics.byte_swap(x) if swap else x)
+		case  8: x := (^u64)(v.data)^;  bit_data = u128(intrinsics.byte_swap(x) if swap else x)
+		case 16: x := (^u128)(v.data)^; bit_data = intrinsics.byte_swap(x) if swap else x
 		case: panic("unknown bit_size size")
 		}
 		io.write_u128(w, bit_data) or_return
 	}
 
 	return
+}
+
+@(private)
+marshal_elements :: proc(w: io.Writer, data: rawptr, elem_id: typeid, elem_size, count: int, opt: ^Marshal_Options) -> Marshal_Error {
+	opt_write_start(w, opt, '[') or_return
+	for i in 0..<count {
+		opt_write_iteration(w, opt, i == 0) or_return
+		_marshal_to_writer(w, any{rawptr(uintptr(data) + uintptr(i*elem_size)), elem_id}, opt) or_return
+	}
+	return opt_write_end(w, opt, ']')
 }
 
 @(private)
@@ -721,34 +655,86 @@ format_float :: proc(buf: []byte, f: f64, bit_size: int, spec: Specification, no
 	If the input string contains a UTF-8 encoding error, then its contents cannot be preserved
 	exactly, and invalid UTF-8 bytes are represented with the Unicode replacement character.
 */
-write_quoted_json_string :: proc(w: io.Writer, str: string) -> io.Error {
+@(private="file")
+json_plain_out_end :: proc "contextless" (s: string, i: int) -> int #no_bounds_check {
+	ONES  :: 0x0101_0101_0101_0101
+	HIGHS :: 0x8080_8080_8080_8080
+
+	i := i
+	for i+8 <= len(s) {
+		x := u64(intrinsics.unaligned_load((^u64le)(raw_data(s[i:]))))
+		q := x ~ ONES*'"'
+		b := x ~ ONES*'\\'
+		d := x ~ ONES*0x7f
+		if found := ((x - ONES*' ') | (q - ONES) | (b - ONES) | (d - ONES) | x) & HIGHS; found != 0 {
+			return i + int(intrinsics.count_trailing_zeros(found) >> 3)
+		}
+		i += 8
+	}
+	for i < len(s) {
+		c := s[i]
+		if c < ' ' || c >= 0x7f || c == '"' || c == '\\' {
+			break
+		}
+		i += 1
+	}
+	return i
+}
+
+write_quoted_json_string :: proc(w: io.Writer, str: string) -> io.Error #no_bounds_check {
 	// NOTE: In JSON-by-spec, only double quotes (`"`) are valid, so we always emit those.
 	//       The unmarshaler is permissive and would also accept single quotes (`'`).
 	quote :: '"'
-	io.write_byte(w, quote) or_return
 
-	for width, s := 0, str; len(s) > 0; s = s[width:] {
-		r := rune(s[0])
-		width = 1
+	i := json_plain_out_end(str, 0)
+	if i == len(str) && len(str) <= 62 {
+		buf: [64]byte = ---
+		buf[0] = quote
+		copy(buf[1:], str)
+		buf[len(str)+1] = quote
+		io.write_string(w, string(buf[:len(str)+2])) or_return
+		return nil
+	}
+
+	io.write_byte(w, quote) or_return
+	if i > 0 {
+		io.write_string(w, str[:i]) or_return
+	}
+
+	first := true
+	for i < len(str) {
+		run := i
+		if !first {
+			i = json_plain_out_end(str, i)
+		}
+		first = false
+		for i < len(str) && str[i] >= utf8.RUNE_SELF {
+			r, width := utf8.decode_rune_in_string(str[i:])
+			if (width == 1 && r == utf8.RUNE_ERROR) || !utf8.is_printable(r) {
+				break
+			}
+			i = json_plain_out_end(str, i + width)
+		}
+		if i > run {
+			io.write_string(w, str[run:i]) or_return
+		}
+		if i >= len(str) {
+			break
+		}
+
+		r := rune(str[i])
+		width := 1
 		if r >= utf8.RUNE_SELF {
-			r, width = utf8.decode_rune_in_string(s)
+			r, width = utf8.decode_rune_in_string(str[i:])
 		}
 		if width == 1 && r == utf8.RUNE_ERROR {
 			// JSON has no escape for arbitrary bytes, so represent invalid UTF-8
 			// using the replacement character.
-			// NOTE(bplu4t2f):
-			//     It is not possible to encode this in such a way that it would survive
-			//     a round-trip through the unmarshaler. Even if we encode the next invalid
-			//     byte as `\u00##`, the problem is that an invalid `\u00ff` would later
-			//     not parse back as `0xff` in the unmarshaler, but rather as `\xc3\xbf`.
-			//     I currently see no way how we could build marshaler and unmarshaler
-			//     so that UTF-8 encoding errors in the input string would survive a
-			//     round-trip, while also staying compatible with the spec.
-			io.write_encoded_and_escaped_rune(w, unicode.REPLACEMENT_CHAR, quote = 0) or_return
-			continue
+			io.write_string(w, "\xef\xbf\xbd") or_return
+		} else {
+			write_json_escaped_rune(w, r) or_return
 		}
-
-		write_json_escaped_rune(w, r) or_return
+		i += width
 	}
 
 	io.write_byte(w, quote) or_return
@@ -770,59 +756,54 @@ write_quoted_json_string :: proc(w: io.Writer, str: string) -> io.Error {
 	Other runes are escaped only if they represent an unprintable or otherwise problematic
 	character, such as `\u0300`.
 */
-write_json_escaped_rune :: proc(w: io.Writer, r: rune) -> io.Error {
-	if r < 0 || r > unicode.MAX_RUNE || utf8.SURROGATE_MIN <= r && r <= utf8.SURROGATE_MAX {
+write_json_escaped_rune :: proc(w: io.Writer, r: rune) -> io.Error #no_bounds_check {
+	put_u4 :: #force_inline proc(dst: []byte, v: u16) #no_bounds_check {
+		dst[0], dst[1] = '\\', 'u'
+		dst[2] = strconv.digits[(v >> 12) & 0xf]
+		dst[3] = strconv.digits[(v >>  8) & 0xf]
+		dst[4] = strconv.digits[(v >>  4) & 0xf]
+		dst[5] = strconv.digits[ v        & 0xf]
+	}
+
+	if !utf8.valid_rune(r) {
 		// Early out here. This is basically encoding error in the input; data will be lost.
 		// See NOTE in write_quoted_json_string.
 		// The best we can do is ensure that we emit valid JSON at least.
-		return write_json_escaped_rune(w, unicode.REPLACEMENT_CHAR)
+		io.write_string(w, "\xef\xbf\xbd") or_return
+		return nil
 	}
 
-	if r == '"' || r == '\\' {
-		io.write_byte(w, '\\')    or_return
-		io.write_byte(w, byte(r)) or_return
-		return nil
+	switch r {
+	case '"':  io.write_string(w, `\"`) or_return; return nil
+	case '\\': io.write_string(w, `\\`) or_return; return nil
+	case '\b': io.write_string(w, `\b`) or_return; return nil
+	case '\f': io.write_string(w, `\f`) or_return; return nil
+	case '\n': io.write_string(w, `\n`) or_return; return nil
+	case '\r': io.write_string(w, `\r`) or_return; return nil
+	case '\t': io.write_string(w, `\t`) or_return; return nil
 	}
 
 	if utf8.is_printable(r) {
-		io.write_encoded_and_escaped_rune(w, r, quote = 0) or_return
-		return nil
-	}
-
-	if r < 32 {
-		switch r {
-		case '\b': io.write_string(w, `\b`) or_return
-		case '\f': io.write_string(w, `\f`) or_return
-		case '\n': io.write_string(w, `\n`) or_return
-		case '\r': io.write_string(w, `\r`) or_return
-		case '\t': io.write_string(w, `\t`) or_return
-		case:
-			// Other control characters:  \u00##
-			io.write_string(w, `\u00`)                   or_return
-			io.write_byte(w, strconv.digits[r>>4 & 0xf]) or_return
-			io.write_byte(w, strconv.digits[r    & 0xf]) or_return
+		if r < utf8.RUNE_SELF {
+			io.write_byte(w, byte(r)) or_return
+		} else {
+			b, n := utf8.encode_rune(r)
+			io.write_string(w, string(b[:n])) or_return
 		}
 		return nil
 	}
 
-	c := r
-
-	if c <= 0xffff {
-		// Encode as  \u####
-		io.write_string(w, `\u`) or_return
-		for s := 12; s >= 0; s -= 4 {
-			io.write_byte(w, strconv.digits[c>>uint(s) & 0xf]) or_return
-		}
+	if r <= 0xffff {
+		buf: [6]byte = ---
+		put_u4(buf[:], u16(r))
+		io.write_string(w, string(buf[:])) or_return
 	} else {
-		// Encode as UTF-16 surrogate pair:  \u####\u####
-		buf: [2]u16
-		utf16.encode(buf[:], []rune{c})
-		for bc in buf {
-			io.write_string(w, `\u`) or_return
-			for s := 12; s >= 0; s -= 4 {
-				io.write_byte(w, strconv.digits[bc>>uint(s) & 0xf]) or_return
-			}
-		}
+		surr: [2]u16
+		utf16.encode(surr[:], []rune{r})
+		buf: [12]byte = ---
+		put_u4(buf[:6], surr[0])
+		put_u4(buf[6:], surr[1])
+		io.write_string(w, string(buf[:])) or_return
 	}
 
 	return nil
@@ -854,6 +835,14 @@ opt_write_comment :: proc(w: io.Writer, opt: ^Marshal_Options, comment: ^string)
 opt_write_key :: proc(w: io.Writer, opt: ^Marshal_Options, name: string) -> (err: Marshal_Error)  {
 	switch opt.spec {
 	case .JSON, .JSON5:
+		if len(name) <= 60 && json_plain_out_end(name, 0) == len(name) {
+			buf: [64]byte = ---
+			buf[0] = '"'
+			n := copy(buf[1:], name) + 1
+			buf[n], buf[n+1], buf[n+2] = '"', ':', ' '
+			io.write_string(w, string(buf[:n + (3 if opt.pretty else 2)])) or_return
+			return
+		}
 		write_quoted_json_string(w, name) or_return
 		io.write_string(w, ": " if opt.pretty else ":") or_return
 
@@ -921,37 +910,17 @@ opt_write_iteration :: proc(w: io.Writer, opt: ^Marshal_Options, first_iteration
 			io.write_byte(w, '\n') or_return
 		}
 	}
-
-	switch opt.spec {
-	case .JSON, .JSON5:
-		if !first_iteration {
-			io.write_byte(w, ',') or_return
-
-			if opt.pretty {
-				io.write_byte(w, '\n') or_return
-			}
-		}
-
-		opt_write_indentation(w, opt) or_return
-
-	case .MJSON:
-		if opt.indentation == 0 {
-			opt.mjson_root_has_entries = true
-		}
-		if !first_iteration {
-			// on pretty no commas necessary
-			if opt.pretty {
-				io.write_byte(w, '\n') or_return
-			} else {
-				// comma separation necessary for non pretty output!
-				io.write_byte(w, ',') or_return
-			}
-		}
-
-		opt_write_indentation(w, opt) or_return
+	if opt.spec == .MJSON && opt.indentation == 0 {
+		opt.mjson_root_has_entries = true
 	}
-
-	return
+	if !first_iteration {
+		if opt.pretty {
+			io.write_string(w, "\n" if opt.spec == .MJSON else ",\n") or_return
+		} else {
+			io.write_byte(w, ',') or_return
+		}
+	}
+	return opt_write_indentation(w, opt)
 }
 
 // decrease indent, write spacing and insert end byte
@@ -984,18 +953,13 @@ opt_write_indentation :: proc(w: io.Writer, opt: ^Marshal_Options) -> (err: io.E
 	if !opt.pretty {
 		return
 	}
-
-	if opt.use_spaces {
-		spaces := opt.spaces == 0 ? 4 : opt.spaces
-		for _ in 0..<opt.indentation * spaces {
-			io.write_byte(w, ' ') or_return
-		}
-	} else {
-		for _ in 0..<opt.indentation {
-			io.write_byte(w, '\t') or_return
-		}
+	pad := "                                " if opt.use_spaces else "\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t"
+	rem := opt.indentation * ((4 if opt.spaces == 0 else opt.spaces) if opt.use_spaces else 1)
+	for rem > 0 {
+		n := min(rem, len(pad))
+		io.write_string(w, pad[:n]) or_return
+		rem -= n
 	}
-
 	return
 }
 
@@ -1003,14 +967,20 @@ opt_write_indentation :: proc(w: io.Writer, opt: ^Marshal_Options) -> (err: io.E
 write_integer :: proc(w: io.Writer, a: any, opt: ^Marshal_Options) -> io.Error {
 	ti := type_info_of(a.id)
 	info := ti.variant.(^runtime.Type_Info_Integer)
-	buf: [40]byte
+	buf: [40]byte = ---
 	u := cast_any_int_to_u128(a)
 
 	s: string
 
 	// allow uints to be printed as hex
 	if opt.write_uint_as_hex && !info.signed && (opt.spec == .JSON5 || opt.spec == .MJSON) {
-		s = strconv.write_bits_128(buf[:], u, 16, false, 8*ti.size, "0123456789abcdef", { .Prefix })
+		if ti.size <= 8 {
+			s = strconv.write_bits(buf[:], u64(u), 16, false, 8*ti.size, "0123456789abcdef", { .Prefix })
+		} else {
+			s = strconv.write_bits_128(buf[:], u, 16, false, 8*ti.size, "0123456789abcdef", { .Prefix })
+		}
+	} else if ti.size <= 8 {
+		s = strconv.write_int(buf[:], i64(u), 10) if info.signed else strconv.write_uint(buf[:], u64(u), 10)
 	} else {
 		s = strconv.write_bits_128(buf[:], u, 10, info.signed, 8*ti.size, "0123456789", nil)
 	}
@@ -1020,41 +990,29 @@ write_integer :: proc(w: io.Writer, a: any, opt: ^Marshal_Options) -> io.Error {
 }
 
 @(private)
-cast_any_int_to_u128 :: proc(any_int_value: any) -> u128 {
-	u: u128 = 0
-	switch i in any_int_value {
-	case i8:      u = u128(i)
-	case i16:     u = u128(i)
-	case i32:     u = u128(i)
-	case i64:     u = u128(i)
-	case i128:    u = u128(i)
-	case int:     u = u128(i)
-	case u8:      u = u128(i)
-	case u16:     u = u128(i)
-	case u32:     u = u128(i)
-	case u64:     u = u128(i)
-	case u128:    u = u128(i)
-	case uint:    u = u128(i)
-	case uintptr: u = u128(i)
-
-	case i16le:  u = u128(i)
-	case i32le:  u = u128(i)
-	case i64le:  u = u128(i)
-	case i128le: u = u128(i)
-	case u16le:  u = u128(i)
-	case u32le:  u = u128(i)
-	case u64le:  u = u128(i)
-	case u128le: u = u128(i)
-
-	case i16be:  u = u128(i)
-	case i32be:  u = u128(i)
-	case i64be:  u = u128(i)
-	case i128be: u = u128(i)
-	case u16be:  u = u128(i)
-	case u32be:  u = u128(i)
-	case u64be:  u = u128(i)
-	case u128be: u = u128(i)
+cast_any_int_to_u128 :: proc(a: any) -> u128 {
+	ti := type_info_of(a.id)
+	info := ti.variant.(^runtime.Type_Info_Integer)
+	swap := info.endianness != .Platform && (info.endianness == .Big) != (ODIN_ENDIAN == .Big)
+	switch ti.size {
+	case 1:
+		x := (^u8)(a.data)^
+		return u128(i8(x)) if info.signed else u128(x)
+	case 2:
+		x := (^u16)(a.data)^
+		if swap { x = intrinsics.byte_swap(x) }
+		return u128(i16(x)) if info.signed else u128(x)
+	case 4:
+		x := (^u32)(a.data)^
+		if swap { x = intrinsics.byte_swap(x) }
+		return u128(i32(x)) if info.signed else u128(x)
+	case 8:
+		x := (^u64)(a.data)^
+		if swap { x = intrinsics.byte_swap(x) }
+		return u128(i64(x)) if info.signed else u128(x)
+	case 16:
+		x := (^u128)(a.data)^
+		return intrinsics.byte_swap(x) if swap else x
 	}
-
-	return u
+	return 0
 }

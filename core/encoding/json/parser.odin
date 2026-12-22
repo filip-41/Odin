@@ -226,8 +226,10 @@ parse_value :: proc(p: ^Parser, loc := #caller_location) -> (value: Value, err: 
 	case .Integer:
 		advance_token(p)
 		i, ok := parse_integer(token.text)
-		if u, uok := parse_unsigned_integer(token.text); !ok && uok {
-			i = i128(u)
+		if !ok {
+			if u, uok := parse_unsigned_integer(token.text); uok {
+				i = i128(u)
+			}
 		}
 		value = Integer(i)
 		return
@@ -244,8 +246,9 @@ parse_value :: proc(p: ^Parser, loc := #caller_location) -> (value: Value, err: 
 		}
 
 	case .String:
+		valid := p.tok.validated || p.curr_token_err == nil
 		advance_token(p)
-		return unquote_token(token, p.spec, p.tok.validated, p.allocator, loc)
+		return unquote_token(token, p.spec, valid, p.allocator, loc)
 
 	case .Open_Brace:
 		return parse_object(p, loc)
@@ -377,8 +380,14 @@ parse_array :: proc(p: ^Parser, loc := #caller_location) -> (value: Value, err: 
 }
 
 @(private, require_results)
-bytes_make :: proc(size, alignment: int, allocator: mem.Allocator, loc := #caller_location) -> (bytes: []byte, err: Error) {
-	b, berr := mem.alloc_bytes(size, alignment, allocator, loc)
+bytes_make :: proc(size, alignment: int, allocator: mem.Allocator, loc := #caller_location, zero := true) -> (bytes: []byte, err: Error) {
+	b: []byte
+	berr: mem.Allocator_Error
+	if zero {
+		b, berr = mem.alloc_bytes(size, alignment, allocator, loc)
+	} else {
+		b, berr = mem.alloc_bytes_non_zeroed(size, alignment, allocator, loc)
+	}
 	if berr != nil {
 		if berr == .Out_Of_Memory {
 			err = .Out_Of_Memory
@@ -393,7 +402,7 @@ bytes_make :: proc(size, alignment: int, allocator: mem.Allocator, loc := #calle
 @(require_results)
 clone_string :: proc(s: string, allocator: mem.Allocator, loc := #caller_location) -> (str: string, err: Error) {
 	n := len(s)
-	b := bytes_make(n+1, 1, allocator, loc) or_return
+	b := bytes_make(n+1, 1, allocator, loc, zero = false) or_return
 	copy(b, s)
 	if len(b) > n {
 		b[n] = 0
@@ -405,6 +414,7 @@ clone_string :: proc(s: string, allocator: mem.Allocator, loc := #caller_locatio
 @(require_results)
 parse_object_key :: proc(p: ^Parser, key_allocator: mem.Allocator, loc := #caller_location) -> (key: string, err: Error) {
 	tok := p.curr_token
+	valid := p.tok.validated || p.curr_token_err == nil
 	if p.spec != .JSON {
 		if allow_name_token(p) {
 			return clone_string(tok.text, key_allocator, loc)
@@ -414,22 +424,23 @@ parse_object_key :: proc(p: ^Parser, key_allocator: mem.Allocator, loc := #calle
 		err = .Expected_String_For_Object_Key
 		return
 	}
-	return unquote_token(tok, p.spec, p.tok.validated, key_allocator, loc)
+	return unquote_token(tok, p.spec, valid, key_allocator, loc)
 }
 
 @(private, require_results)
 parse_object_key_view :: proc(p: ^Parser, buf: []byte) -> (key: string, allocated: bool, err: Error) {
 	tok := p.curr_token
+	valid := p.tok.validated || p.curr_token_err == nil
 	if p.spec != .JSON && allow_name_token(p) {
 		return tok.text, false, nil
 	}
 	if expect_token(p, .String) != nil {
 		return "", false, .Expected_String_For_Object_Key
 	}
-	if view, ok := unquote_string_view(tok, p.spec, p.tok.validated, buf); ok {
+	if view, ok := unquote_string_view(tok, p.spec, valid, buf); ok {
 		return view, false, nil
 	}
-	key, err = unquote_token(tok, p.spec, p.tok.validated, p.allocator)
+	key, err = unquote_token(tok, p.spec, valid, p.allocator)
 	return key, err == nil, err
 }
 
@@ -623,31 +634,12 @@ unquote_size :: proc(s: string, i: int, valid: bool) -> int {
 
 @(private, require_results)
 unquote_escapes :: proc(s: string, i, w: int, quote: byte, spec: Specification, valid: bool, b: []byte) -> int {
-	get_u2_rune :: proc(s: string) -> rune {
-		if len(s) < 4 || s[0] != '\\' || s[1] != 'x' {
+	get_hex_rune :: proc(s: string, tag: byte, digits: int) -> rune {
+		if len(s) < 2+digits || s[0] != '\\' || s[1] != tag {
 			return -1
 		}
-
 		r: rune
-		for c in s[2:4] {
-			x: rune
-			switch c {
-			case '0'..='9': x = c - '0'
-			case 'a'..='f': x = c - 'a' + 10
-			case 'A'..='F': x = c - 'A' + 10
-			case: return -1
-			}
-			r = r*16 + x
-		}
-		return r
-	}
-	get_u4_rune :: proc(s: string) -> rune {
-		if len(s) < 6 || s[0] != '\\' || s[1] != 'u' {
-			return -1
-		}
-
-		r: rune
-		for c in s[2:6] {
+		for c in s[2:2+digits] {
 			x: rune
 			switch c {
 			case '0'..='9': x = c - '0'
@@ -678,46 +670,30 @@ unquote_escapes :: proc(s: string, i, w: int, quote: byte, spec: Specification, 
 					i += 3
 				}
 			case '\n':
-				if spec == .JSON {
-					break loop
-				}
+				if spec == .JSON { break loop }
 				i += 1
 			case '\r':
-				if spec == .JSON {
-					break loop
-				}
+				if spec == .JSON { break loop }
 				i += 1
 				if i < len(s) && s[i] == '\n' {
 					i += 1
 				}
-			case '"',  '\'', '\\', '/':
-				b[w] = s[i]
-				i += 1
-				w += 1
-
-			case 'b':
-				b[w] = '\b'
-				i += 1
-				w += 1
-			case 'f':
-				b[w] = '\f'
-				i += 1
-				w += 1
-			case 'r':
-				b[w] = '\r'
-				i += 1
-				w += 1
-			case 't':
-				b[w] = '\t'
-				i += 1
-				w += 1
-			case 'n':
-				b[w] = '\n'
-				i += 1
-				w += 1
+			case '"', '\'', '\\', '/':
+				b[w] = s[i]; i += 1; w += 1
+			case 'b': b[w] = '\b'; i += 1; w += 1
+			case 'f': b[w] = '\f'; i += 1; w += 1
+			case 'r': b[w] = '\r'; i += 1; w += 1
+			case 't': b[w] = '\t'; i += 1; w += 1
+			case 'n': b[w] = '\n'; i += 1; w += 1
+			case '0':
+				if spec == .JSON { break loop }
+				b[w] = '\x00'; i += 1; w += 1
+			case 'v':
+				if spec == .JSON { break loop }
+				b[w] = '\v'; i += 1; w += 1
 			case 'u':
 				i -= 1 // Include the \u in the check for sanity sake
-				r := get_u4_rune(s[i:])
+				r := get_hex_rune(s[i:], 'u', 4)
 				if r < 0 {
 					break loop
 				}
@@ -725,7 +701,7 @@ unquote_escapes :: proc(s: string, i, w: int, quote: byte, spec: Specification, 
 
 				// If this is a surrogate pair, decode as such by taking the next rune too.
 				if r >= utf8.SURROGATE_MIN && r <= utf8.SURROGATE_HIGH_MAX && len(s) > i + 2 && s[i:i+2] == "\\u" {
-					r2 := get_u4_rune(s[i:])
+					r2 := get_hex_rune(s[i:], 'u', 4)
 					if r2 >= utf8.SURROGATE_LOW_MIN && r2 <= utf8.SURROGATE_MAX {
 						i += 6
 						r = utf16.decode_surrogate_pair(r, r2)
@@ -736,38 +712,18 @@ unquote_escapes :: proc(s: string, i, w: int, quote: byte, spec: Specification, 
 				copy(b[w:], buf[:buf_width])
 				w += buf_width
 
-			case '0':
-				if spec != .JSON {
-					b[w] = '\x00'
-					i += 1
-					w += 1
-				} else {
-					break loop
-				}
-			case 'v':
-				if spec != .JSON {
-					b[w] = '\v'
-					i += 1
-					w += 1
-				} else {
-					break loop
-				}
-
 			case 'x':
-				if spec != .JSON {
-					i -= 1 // Include the \x in the check for sanity sake
-					r := get_u2_rune(s[i:])
-					if r < 0 {
-						break loop
-					}
-					i += 4
-
-					buf, buf_width := utf8.encode_rune(r)
-					copy(b[w:], buf[:buf_width])
-					w += buf_width
-				} else {
+				if spec == .JSON { break loop }
+				i -= 1 // Include the \x in the check for sanity sake
+				r := get_hex_rune(s[i:], 'x', 2)
+				if r < 0 {
 					break loop
 				}
+				i += 4
+
+				buf, buf_width := utf8.encode_rune(r)
+				copy(b[w:], buf[:buf_width])
+				w += buf_width
 			}
 
 		case c == quote:

@@ -50,36 +50,136 @@ _digit_value :: proc(r: rune) -> int {
 }
 
 @(private)
-overflow_limits :: #force_inline proc "contextless" ($T: typeid, base: int, neg: bool) -> (cut, lim: T) {
-	limits :: #force_inline proc "contextless" ($B: int, neg: bool) -> (cut, lim: T) {
-		when min(T) < 0 {
-			if neg {
-				return min(T)/T(B), -(min(T)%T(B))
+_parse_uint_digits :: #force_inline proc($T: typeid, s: string, base: T, max_u: T) -> (u: T, i: int, digits: int) where T == u64 || T == u128 {
+	#no_bounds_check {
+		n := len(s)
+		if base == 10 {
+			safe_cut8 := max_u / 100_000_000
+			for i + 8 <= n && u < safe_cut8 {
+				v := read8_to_u64(s, i)
+				if !is_made_of_eight_digits_fast(v) {
+					break
+				}
+				u = u*100_000_000 + T(parse_eight_digits_unrolled(v))
+				i += 8
+				digits += 8
+			}
+			if i + 4 <= n && u < max_u / 10_000 {
+				v := read4_to_u32(s, i)
+				if is_made_of_four_digits_fast(v) {
+					u = u*10_000 + T(parse_four_digits_unrolled(v))
+					i += 4
+					digits += 4
+				}
+			}
+			cut := max_u / 10
+			lim := max_u % 10
+			for i < n {
+				c := s[i]
+				if c == '_' {
+					i += 1
+					continue
+				}
+				v := T(c - '0')
+				if v >= 10 {
+					break
+				}
+				if u > cut || (u == cut && v > lim) {
+					break
+				}
+				u = u*10 + v
+				i += 1
+				digits += 1
+			}
+			return
+		}
+
+		cut, lim: T
+		switch base {
+		case 2:  cut, lim = max_u / 2,  max_u % 2
+		case 8:  cut, lim = max_u / 8,  max_u % 8
+		case 12: cut, lim = max_u / 12, max_u % 12
+		case 16: cut, lim = max_u / 16, max_u % 16
+		case:    cut, lim = max_u / base, max_u % base
+		}
+		for i < n {
+			c := s[i]
+			if c == '_' {
+				i += 1
+				continue
+			}
+			v := T(hex_digit_table[c])
+			if v >= base {
+				break
+			}
+			if u > cut || (u == cut && v > lim) {
+				break
+			}
+			u = u*base + v
+			i += 1
+			digits += 1
+		}
+	}
+	return
+}
+
+@(private)
+_parse_int :: #force_inline proc($T: typeid, str: string, base: int, $MAYBE_PREFIX: bool, n: ^int) -> (value: T, ok: bool) where T == i64 || T == u64 || T == i128 || T == u128 {
+	when !MAYBE_PREFIX {
+		assert(1 <= base && base <= 16, "base must be 1-16")
+	}
+	s := str
+	defer if n != nil { n^ = len(str) - len(s) }
+	if s == "" {
+		return
+	}
+
+	SIGNED :: min(T) < 0
+	U :: u64 when size_of(T) == 8 else u128
+
+	neg := false
+	if len(s) > 1 {
+		switch s[0] {
+		case '-':
+			when SIGNED {
+				neg = true
+				s = s[1:]
+			}
+		case '+':
+			s = s[1:]
+		}
+	}
+
+	b := U(base)
+	start := 0
+	when MAYBE_PREFIX {
+		b = 10
+		before := len(s)
+		if len(s) > 2 && s[0] == '0' {
+			switch s[1] {
+			case 'b': b =  2; s = s[2:]
+			case 'o': b =  8; s = s[2:]
+			case 'd': b = 10; s = s[2:]
+			case 'z': b = 12; s = s[2:]
+			case 'x': b = 16; s = s[2:]
 			}
 		}
-		return max(T)/T(B), max(T)%T(B)
-	}
-	switch base {
-	case 2:  return limits(2,  neg)
-	case 8:  return limits(8,  neg)
-	case 10: return limits(10, neg)
-	case 12: return limits(12, neg)
-	case 16: return limits(16, neg)
-	}
-	b := T(base)
-	when min(T) < 0 {
-		if b <= 0 {
-			return // Every digit is `>= b`, so the limits are never used.
+		if len(s) != before {
+			start = len(str) - before + 1
 		}
-		if neg {
-			return min(T)/b, -(min(T)%b)
-		}
+	}
+
+	max_u := U(max(T)) + U(neg) when SIGNED else max(U)
+	u, i, digits := _parse_uint_digits(U, s, b, max_u)
+	when SIGNED {
+		value = T(0 - u) if neg else T(u)
 	} else {
-		if b == 0 {
-			return // Every digit is `>= b`, so the limits are never used.
-		}
+		value = u
 	}
-	return max(T)/b, max(T)%b
+	s = s[i:] if digits > 0 else str[start:]
+	// Underscores are only separators; at least one digit is required.
+	ok = len(s) == 0 && digits > 0
+	return
 }
 
 /*
@@ -108,59 +208,7 @@ Output:
 - ok: ok=false if no numeric value of the appropriate base could be found, or if the input string contained more than just the number.
 */
 parse_i64_of_base :: proc(str: string, base: int, n: ^int = nil) -> (value: i64, ok: bool) {
-	assert(1 <= base && base <= 16, "base must be 1-16")
-
-	s := str
-
-	defer if n != nil { n^ = len(str)-len(s) }
-
-	if s == "" {
-		return
-	}
-
-	neg := false
-	if len(s) > 1 {
-		switch s[0] {
-		case '-':
-			neg = true
-			s = s[1:]
-		case '+':
-			s = s[1:]
-		}
-	}
-
-
-	cut, lim := overflow_limits(i64, base, neg)
-
-	i, digits := 0, 0
-	for r in s {
-		if r == '_' {
-			i += 1
-			continue
-		}
-		v := i64(_digit_value(r))
-		if v >= i64(base) {
-			break
-		}
-		if neg {
-			// Accumulate negatively so that min(i64) is accepted.
-			if value < cut || (value == cut && v > lim) {
-				break
-			}
-			value = value*i64(base) - v
-		} else {
-			if value > cut || (value == cut && v > lim) {
-				break
-			}
-			value = value*i64(base) + v
-		}
-		i += 1
-		digits += 1
-	}
-	s = s[i:] if digits > 0 else str
-	// Underscores are only separators; at least one digit is required.
-	ok = len(s) == 0 && digits > 0
-	return
+	return _parse_int(i64, str, base, false, n)
 }
 /*
 Parses an integer value from the input string in base 10, unless there's a prefix
@@ -191,69 +239,7 @@ Output:
 - ok: ok=false if a valid integer could not be found, or if the input string contained more than just the number.
 */
 parse_i64_maybe_prefixed :: proc(str: string, n: ^int = nil) -> (value: i64, ok: bool) {
-	s := str
-	defer if n != nil { n^ = len(str)-len(s) }
-	if s == "" {
-		return
-	}
-
-	neg := false
-	if len(s) > 1 {
-		switch s[0] {
-		case '-':
-			neg = true
-			s = s[1:]
-		case '+':
-			s = s[1:]
-		}
-	}
-
-
-	base: i64 = 10
-	before := len(s)
-	if len(s) > 2 && s[0] == '0' {
-		switch s[1] {
-		case 'b': base =  2;  s = s[2:]
-		case 'o': base =  8;  s = s[2:]
-		case 'd': base = 10;  s = s[2:]
-		case 'z': base = 12;  s = s[2:]
-		case 'x': base = 16;  s = s[2:]
-		}
-	}
-	start := 0 if len(s) == before else len(str) - before + 1
-
-
-	cut, lim := overflow_limits(i64, int(base), neg)
-
-	i, digits := 0, 0
-	for r in s {
-		if r == '_' {
-			i += 1
-			continue
-		}
-		v := i64(_digit_value(r))
-		if v >= base {
-			break
-		}
-		if neg {
-			// Accumulate negatively so that min(i64) is accepted.
-			if value < cut || (value == cut && v > lim) {
-				break
-			}
-			value = value*base - v
-		} else {
-			if value > cut || (value == cut && v > lim) {
-				break
-			}
-			value = value*base + v
-		}
-		i += 1
-		digits += 1
-	}
-	s = s[i:] if digits > 0 else str[start:]
-	// Underscores are only separators; at least one digit is required.
-	ok = len(s) == 0 && digits > 0
-	return
+	return _parse_int(i64, str, 10, true, n)
 }
 //
 parse_i64 ::proc{parse_i64_maybe_prefixed, parse_i64_of_base}
@@ -288,41 +274,7 @@ Output:
 - ok: A boolean indicating whether the parsing was successful
 */
 parse_u64_of_base :: proc(str: string, base: int, n: ^int = nil) -> (value: u64, ok: bool) {
-	assert(1 <= base && base <= 16, "base must be 1-16")
-	s := str
-	defer if n != nil { n^ = len(str)-len(s) }
-	if s == "" {
-		return
-	}
-
-	if len(s) > 1 && s[0] == '+' {
-		s = s[1:]
-	}
-
-	cut, lim := overflow_limits(u64, base, false)
-
-	i, digits := 0, 0
-	for r in s {
-		if r == '_' {
-			i += 1
-			continue
-		}
-		v := u64(_digit_value(r))
-		if v >= u64(base) {
-			break
-		}
-		if value > cut || (value == cut && v > lim) {
-			break
-		}
-		value = value*u64(base) + v
-		i += 1
-		digits += 1
-	}
-	s = s[i:] if digits > 0 else str
-
-	// Underscores are only separators; at least one digit is required.
-	ok = len(s) == 0 && digits > 0
-	return
+	return _parse_int(u64, str, base, false, n)
 }
 /*
 Parses an unsigned 64-bit integer value from the input string, using the specified base or inferring the base from a prefix
@@ -354,54 +306,7 @@ Output:
 - ok: ok=false if a valid integer could not be found, if the value was negative, or if the input string contained more than just the number.
 */
 parse_u64_maybe_prefixed :: proc(str: string, n: ^int = nil) -> (value: u64, ok: bool) {
-	s := str
-	defer if n != nil { n^ = len(str)-len(s) }
-	if s == "" {
-		return
-	}
-
-	if len(s) > 1 && s[0] == '+' {
-		s = s[1:]
-	}
-
-
-	base := u64(10)
-	before := len(s)
-	if len(s) > 2 && s[0] == '0' {
-		switch s[1] {
-		case 'b': base =  2;  s = s[2:]
-		case 'o': base =  8;  s = s[2:]
-		case 'd': base = 10;  s = s[2:]
-		case 'z': base = 12;  s = s[2:]
-		case 'x': base = 16;  s = s[2:]
-		}
-	}
-	start := 0 if len(s) == before else len(str) - before + 1
-
-	cut, lim := overflow_limits(u64, int(base), false)
-
-	i, digits := 0, 0
-	for r in s {
-		if r == '_' {
-			i += 1
-			continue
-		}
-		v := u64(_digit_value(r))
-		if v >= base {
-			break
-		}
-		if value > cut || (value == cut && v > lim) {
-			break
-		}
-		value = value*base + v
-		i += 1
-		digits += 1
-	}
-	s = s[i:] if digits > 0 else str[start:]
-
-	// Underscores are only separators; at least one digit is required.
-	ok = len(s) == 0 && digits > 0
-	return
+	return _parse_int(u64, str, 10, true, n)
 }
 //
 parse_u64 ::proc{parse_u64_maybe_prefixed, parse_u64_of_base}
@@ -523,57 +428,7 @@ Output:
 - ok: false if no numeric value of the appropriate base could be found, or if the input string contained more than just the number.
 */
 parse_i128_of_base :: proc(str: string, base: int, n: ^int = nil) -> (value: i128, ok: bool) {
-	assert(1 <= base && base <= 16, "base must be 1-16")
-
-	s := str
-	defer if n != nil { n^ = len(str)-len(s) }
-	if s == "" {
-		return
-	}
-
-	neg := false
-	if len(s) > 1 {
-		switch s[0] {
-		case '-':
-			neg = true
-			s = s[1:]
-		case '+':
-			s = s[1:]
-		}
-	}
-
-
-	cut, lim := overflow_limits(i128, base, neg)
-
-	i, digits := 0, 0
-	for r in s {
-		if r == '_' {
-			i += 1
-			continue
-		}
-		v := i128(_digit_value(r))
-		if v >= i128(base) {
-			break
-		}
-		if neg {
-			// Accumulate negatively so that min(i128) is accepted.
-			if value < cut || (value == cut && v > lim) {
-				break
-			}
-			value = value*i128(base) - v
-		} else {
-			if value > cut || (value == cut && v > lim) {
-				break
-			}
-			value = value*i128(base) + v
-		}
-		i += 1
-		digits += 1
-	}
-	s = s[i:] if digits > 0 else str
-	// Underscores are only separators; at least one digit is required.
-	ok = len(s) == 0 && digits > 0
-	return
+	return _parse_int(i128, str, base, false, n)
 }
 /*
 Parses an integer value from a string in base 10, unless there's a prefix
@@ -604,69 +459,7 @@ Output:
 - ok: `false` if a valid integer could not be found, or if the input string contained more than just the number.
 */
 parse_i128_maybe_prefixed :: proc(str: string, n: ^int = nil) -> (value: i128, ok: bool) {
-	s := str
-	defer if n != nil { n^ = len(str)-len(s) }
-	if s == "" {
-		return
-	}
-
-	neg := false
-	if len(s) > 1 {
-		switch s[0] {
-		case '-':
-			neg = true
-			s = s[1:]
-		case '+':
-			s = s[1:]
-		}
-	}
-
-
-	base: i128 = 10
-	before := len(s)
-	if len(s) > 2 && s[0] == '0' {
-		switch s[1] {
-		case 'b': base =  2;  s = s[2:]
-		case 'o': base =  8;  s = s[2:]
-		case 'd': base = 10;  s = s[2:]
-		case 'z': base = 12;  s = s[2:]
-		case 'x': base = 16;  s = s[2:]
-		}
-	}
-	start := 0 if len(s) == before else len(str) - before + 1
-
-
-	cut, lim := overflow_limits(i128, int(base), neg)
-
-	i, digits := 0, 0
-	for r in s {
-		if r == '_' {
-			i += 1
-			continue
-		}
-		v := i128(_digit_value(r))
-		if v >= base {
-			break
-		}
-		if neg {
-			// Accumulate negatively so that min(i128) is accepted.
-			if value < cut || (value == cut && v > lim) {
-				break
-			}
-			value = value*base - v
-		} else {
-			if value > cut || (value == cut && v > lim) {
-				break
-			}
-			value = value*base + v
-		}
-		i += 1
-		digits += 1
-	}
-	s = s[i:] if digits > 0 else str[start:]
-	// Underscores are only separators; at least one digit is required.
-	ok = len(s) == 0 && digits > 0
-	return
+	return _parse_int(i128, str, 10, true, n)
 }
 //
 parse_i128 ::proc{parse_i128_maybe_prefixed, parse_i128_of_base}
@@ -700,41 +493,7 @@ Output:
 - ok: `false` if no numeric value of the appropriate base could be found, or if the input string contained more than just the number.
 */
 parse_u128_of_base :: proc(str: string, base: int, n: ^int = nil) -> (value: u128, ok: bool) {
-	assert(1 <= base && base <= 16, "base must be 1-16")
-	s := str
-	defer if n != nil { n^ = len(str)-len(s) }
-	if s == "" {
-		return
-	}
-
-	if len(s) > 1 && s[0] == '+' {
-		s = s[1:]
-	}
-
-	cut, lim := overflow_limits(u128, base, false)
-
-	i, digits := 0, 0
-	for r in s {
-		if r == '_' {
-			i += 1
-			continue
-		}
-		v := u128(_digit_value(r))
-		if v >= u128(base) {
-			break
-		}
-		if value > cut || (value == cut && v > lim) {
-			break
-		}
-		value = value*u128(base) + v
-		i += 1
-		digits += 1
-	}
-	s = s[i:] if digits > 0 else str
-
-	// Underscores are only separators; at least one digit is required.
-	ok = len(s) == 0 && digits > 0
-	return
+	return _parse_int(u128, str, base, false, n)
 }
 /*
 Parses an unsigned integer value from a string in base 10, unless there's a prefix
@@ -765,54 +524,7 @@ Output:
 - ok: false if a valid integer could not be found, if the value was negative, or if the input string contained more than just the number.
 */
 parse_u128_maybe_prefixed :: proc(str: string, n: ^int = nil) -> (value: u128, ok: bool) {
-	s := str
-	defer if n != nil { n^ = len(str)-len(s) }
-	if s == "" {
-		return
-	}
-
-	if len(s) > 1 && s[0] == '+' {
-		s = s[1:]
-	}
-
-
-	base := u128(10)
-	before := len(s)
-	if len(s) > 2 && s[0] == '0' {
-		switch s[1] {
-		case 'b': base =  2;  s = s[2:]
-		case 'o': base =  8;  s = s[2:]
-		case 'd': base = 10;  s = s[2:]
-		case 'z': base = 12;  s = s[2:]
-		case 'x': base = 16;  s = s[2:]
-		}
-	}
-	start := 0 if len(s) == before else len(str) - before + 1
-
-	cut, lim := overflow_limits(u128, int(base), false)
-
-	i, digits := 0, 0
-	for r in s {
-		if r == '_' {
-			i += 1
-			continue
-		}
-		v := u128(_digit_value(r))
-		if v >= base {
-			break
-		}
-		if value > cut || (value == cut && v > lim) {
-			break
-		}
-		value = value*base + v
-		i += 1
-		digits += 1
-	}
-	s = s[i:] if digits > 0 else str[start:]
-
-	// Underscores are only separators; at least one digit is required.
-	ok = len(s) == 0 && digits > 0
-	return
+	return _parse_int(u128, str, 10, true, n)
 }
 //
 parse_u128 ::proc{parse_u128_maybe_prefixed, parse_u128_of_base}
@@ -2476,14 +2188,6 @@ Output:
 - err: `.None`, or why the character could not be unquoted
 */
 unquote_char :: proc(str: string, quote: byte) -> (r: rune, multiple_bytes: bool, tail_string: string, err: Unquote_Error) {
-	hex_to_int :: proc(c: byte) -> int {
-		switch c {
-		case '0'..='9': return int(c-'0')
-		case 'a'..='f': return int(c-'a')+10
-		case 'A'..='F': return int(c-'A')+10
-		}
-		return -1
-	}
 	w: int
 
 	if len(str) == 0 {
@@ -2555,8 +2259,8 @@ unquote_char :: proc(str: string, quote: byte) -> (r: rune, multiple_bytes: bool
 		}
 
 		for i in 0..<count {
-			d := hex_to_int(s[i])
-			if d < 0 {
+			d := hex_digit_table[s[i]]
+			if d >= 16 {
 				return 0, false, "", .Invalid_Escape
 			}
 			r = (r<<4) | rune(d)

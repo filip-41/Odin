@@ -121,41 +121,37 @@ _marshal_into_encoder :: proc(e: Encoder, v: any, ti: ^runtime.Type_Info) -> (er
 		case Negative_U64: return err_conv(_encode_u64(e, u64(vv), .Negative))
 		}
 
-		switch i in a {
-		case i8:      return _encode_uint(e.writer, _int_to_uint(i))
-		case i16:     return err_conv(_encode_uint(e, _int_to_uint(i)))
-		case i32:     return err_conv(_encode_uint(e, _int_to_uint(i)))
-		case i64:     return err_conv(_encode_uint(e, _int_to_uint(i)))
-		case i128:    return err_conv(_encode_i128(e, i))
-		case int:     return err_conv(_encode_uint(e, _int_to_uint(i64(i))))
-
-		case u8:      return _encode_uint(e.writer, i)
-		case u16:     return err_conv(_encode_uint(e, i))
-		case u32:     return err_conv(_encode_uint(e, i))
-		case u64:     return err_conv(_encode_uint(e, i))
-		case u128:    return err_conv(_encode_uint(e, _u128_to_u64(u128(i)) or_return))
-		case uint:    return err_conv(_encode_uint(e, u64(i)))
-		case uintptr: return err_conv(_encode_uint(e, u64(i)))
-
-		case i16le:  return err_conv(_encode_uint(e, _int_to_uint(i16(i))))
-		case i32le:  return err_conv(_encode_uint(e, _int_to_uint(i32(i))))
-		case i64le:  return err_conv(_encode_uint(e, _int_to_uint(i64(i))))
-		case i128le: return err_conv(_encode_i128(e, i128(i)))
-
-		case u16le:  return err_conv(_encode_uint(e, u16(i)))
-		case u32le:  return err_conv(_encode_uint(e, u32(i)))
-		case u64le:  return err_conv(_encode_uint(e, u64(i)))
-		case u128le: return err_conv(_encode_uint(e, _u128_to_u64(u128(i)) or_return))
-
-		case i16be:  return err_conv(_encode_uint(e, _int_to_uint(i16(i))))
-		case i32be:  return err_conv(_encode_uint(e, _int_to_uint(i32(i))))
-		case i64be:  return err_conv(_encode_uint(e, _int_to_uint(i64(i))))
-		case i128be: return err_conv(_encode_i128(e, i128(i)))
-
-		case u16be:  return err_conv(_encode_uint(e, u16(i)))
-		case u32be:  return err_conv(_encode_uint(e, u32(i)))
-		case u64be:  return err_conv(_encode_uint(e, u64(i)))
-		case u128be: return err_conv(_encode_uint(e, _u128_to_u64(u128(i)) or_return))
+		when size_of(int) != 8 {
+			switch a.id {
+			case int:           return err_conv(_encode_uint(e, _int_to_uint(i64((^int)(a.data)^))))
+			case uint, uintptr: return err_conv(_encode_uint(e, u64((^uint)(a.data)^)))
+			}
+		}
+		swap := info.endianness != .Platform && (info.endianness == .Big) != (ODIN_ENDIAN == .Big)
+		switch ti.size {
+		case 1:
+			x := (^u8)(a.data)^
+			return _encode_uint(e.writer, _int_to_uint(i8(x))) if info.signed else _encode_uint(e.writer, x)
+		case 2:
+			x := (^u16)(a.data)^
+			if swap { x = intrinsics.byte_swap(x) }
+			if info.signed { return err_conv(_encode_uint(e, _int_to_uint(i16(x)))) }
+			return err_conv(_encode_uint(e, x))
+		case 4:
+			x := (^u32)(a.data)^
+			if swap { x = intrinsics.byte_swap(x) }
+			if info.signed { return err_conv(_encode_uint(e, _int_to_uint(i32(x)))) }
+			return err_conv(_encode_uint(e, x))
+		case 8:
+			x := (^u64)(a.data)^
+			if swap { x = intrinsics.byte_swap(x) }
+			if info.signed { return err_conv(_encode_uint(e, _int_to_uint(i64(x)))) }
+			return err_conv(_encode_uint(e, x))
+		case 16:
+			x := (^u128)(a.data)^
+			if swap { x = intrinsics.byte_swap(x) }
+			if info.signed { return err_conv(_encode_i128(e, i128(x))) }
+			return err_conv(_encode_uint(e, _u128_to_u64(x) or_return))
 		}
 
 	case ^runtime.Type_Info_Rune:
@@ -178,30 +174,22 @@ _marshal_into_encoder :: proc(e: Encoder, v: any, ti: ^runtime.Type_Info) -> (er
 		}
 
 	case ^runtime.Type_Info_Complex:
+		arr: [2]Value
 		switch z in a {
-		case complex32:
-			arr: [2]Value = {real(z), imag(z)}
-			return err_conv(_encode_array(e, arr[:]))
-		case complex64:
-			arr: [2]Value = {real(z), imag(z)}
-			return err_conv(_encode_array(e, arr[:]))
-		case complex128:
-			arr: [2]Value = {real(z), imag(z)}
-			return err_conv(_encode_array(e, arr[:]))
+		case complex32:  arr = {real(z), imag(z)}
+		case complex64:  arr = {real(z), imag(z)}
+		case complex128: arr = {real(z), imag(z)}
 		}
+		return err_conv(_encode_array(e, arr[:]))
 
 	case ^runtime.Type_Info_Quaternion:
+		arr: [4]Value
 		switch q in a {
-		case quaternion64:
-			arr: [4]Value = {imag(q), jmag(q), kmag(q), real(q)}
-			return err_conv(_encode_array(e, arr[:]))
-		case quaternion128:
-			arr: [4]Value = {imag(q), jmag(q), kmag(q), real(q)}
-			return err_conv(_encode_array(e, arr[:]))
-		case quaternion256:
-			arr: [4]Value = {imag(q), jmag(q), kmag(q), real(q)}
-			return err_conv(_encode_array(e, arr[:]))
+		case quaternion64:  arr = {imag(q), jmag(q), kmag(q), real(q)}
+		case quaternion128: arr = {imag(q), jmag(q), kmag(q), real(q)}
+		case quaternion256: arr = {imag(q), jmag(q), kmag(q), real(q)}
 		}
+		return err_conv(_encode_array(e, arr[:]))
 
 	case ^runtime.Type_Info_String:
 		switch s in a {
@@ -219,41 +207,23 @@ _marshal_into_encoder :: proc(e: Encoder, v: any, ti: ^runtime.Type_Info) -> (er
 		}
 
 	case ^runtime.Type_Info_Array:
-		if info.elem.id == byte {
-			raw := ([^]byte)(v.data)
-			return err_conv(_encode_bytes(e, raw[:info.count]))
-		}
-		return _marshal_elements(e, v.data, info.elem, info.elem_size, info.count)
+		return _marshal_elements(e, v.data, info.elem, info.elem_size, info.count, true)
 
 	case ^runtime.Type_Info_Enumerated_Array:
 		// index := runtime.type_info_base(info.index).variant.(^runtime.Type_Info_Enum)
 		return _marshal_elements(e, v.data, info.elem, info.elem_size, info.count)
 
 	case ^runtime.Type_Info_Dynamic_Array:
-		if info.elem.id == byte {
-			raw := (^[dynamic]byte)(v.data)
-			return err_conv(_encode_bytes(e, raw[:]))
-		}
-
 		array := (^mem.Raw_Dynamic_Array)(v.data)
-		return _marshal_elements(e, array.data, info.elem, info.elem_size, array.len)
+		return _marshal_elements(e, array.data, info.elem, info.elem_size, array.len, true)
 
 	case ^runtime.Type_Info_Fixed_Capacity_Dynamic_Array:
 		array_len := (^int)(uintptr(v.data) + info.len_offset)^
-		if info.elem.id == byte {
-			raw := runtime.Raw_Slice{v.data, array_len}
-			return err_conv(_encode_bytes(e, transmute([]byte)raw))
-		}
-		return _marshal_elements(e, v.data, info.elem, info.elem_size, array_len)
+		return _marshal_elements(e, v.data, info.elem, info.elem_size, array_len, true)
 
 	case ^runtime.Type_Info_Slice:
-		if info.elem.id == byte {
-			raw := (^[]byte)(v.data)
-			return err_conv(_encode_bytes(e, raw^))
-		}
-
 		array := (^mem.Raw_Slice)(v.data)
-		return _marshal_elements(e, array.data, info.elem, info.elem_size, array.len)
+		return _marshal_elements(e, array.data, info.elem, info.elem_size, array.len, true)
 
 	case ^runtime.Type_Info_Map:
 		m := (^mem.Raw_Map)(v.data)
@@ -289,23 +259,8 @@ _marshal_into_encoder :: proc(e: Encoder, v: any, ti: ^runtime.Type_Info) -> (er
 		//
 		// If the map key is of another type we also allocate space for encoding the key into.
 
-		// To sort a string/cstring we need to first sort by their encoded header/length.
-		// This fits in 9 bytes at most.
-		pre_key :: #force_inline proc(e: Encoder, str: string) -> (res: [10]byte) {
-			e := e
-			builder := strings.builder_from_slice(res[:])
-			e.writer = strings.to_stream(&builder)
-
-			err := _encode_u64(e, u64(len(str)), .Text)
-			assert(err == nil)
-			res[9] = u8(len(builder.buf))
-			assert(res[9] < 10)
-			return
-		}
-
-		Encoded_Entry_Fast :: struct($T: typeid) {
-			pre_key: [10]byte,
-			key:     T,
+		Encoded_String_Entry :: struct {
+			key:     string,
 			val_idx: uintptr,
 		}
 
@@ -315,70 +270,31 @@ _marshal_into_encoder :: proc(e: Encoder, v: any, ti: ^runtime.Type_Info) -> (er
 		}
 
 		switch info.key.id {
-		case string:
-			entries := make([dynamic]Encoded_Entry_Fast(^[]byte), 0, map_cap, e.temp_allocator) or_return
+		case string, cstring:
+			entries := make([dynamic]Encoded_String_Entry, 0, map_cap, e.temp_allocator) or_return
 			defer delete(entries)
 
 			for bucket_index in 0..<map_cap {
 				runtime.map_hash_is_valid(hs[bucket_index]) or_continue
 
-				key := (^[]byte)(runtime.map_cell_index_dynamic(ks, info.map_info.ks, bucket_index))
-				append(&entries, Encoded_Entry_Fast(^[]byte){
-					pre_key = pre_key(e, string(key^)),
-					key     = key,
+				kstr: string
+				if info.key.id == string {
+					kstr = (^string)(runtime.map_cell_index_dynamic(ks, info.map_info.ks, bucket_index))^
+				} else {
+					kstr = string((^cstring)(runtime.map_cell_index_dynamic(ks, info.map_info.ks, bucket_index))^)
+				}
+				append(&entries, Encoded_String_Entry{
+					key     = kstr,
 					val_idx = bucket_index,
 				})
 			}
 
-			slice.cold_sort_by_cmp(entries[:], proc(a, b: Encoded_Entry_Fast(^[]byte)) -> slice.Ordering {
-				a, b := a, b
-				pre_cmp := slice.Ordering(bytes.compare(a.pre_key[:a.pre_key[9]], b.pre_key[:b.pre_key[9]]))
-				if pre_cmp != .Equal {
-					return pre_cmp
-				}
-
-				return slice.Ordering(bytes.compare(a.key^, b.key^))
-			})
-			
-			for &entry in entries {
-				io.write_full(e.writer, entry.pre_key[:entry.pre_key[9]]) or_return
-				io.write_full(e.writer, entry.key^) or_return
-
-				value := rawptr(runtime.map_cell_index_dynamic(vs, info.map_info.vs, entry.val_idx))
-				marshal_into(e, any{ value, info.value.id }) or_return
-			}
-			return
-
-		case cstring:
-			entries := make([dynamic]Encoded_Entry_Fast(^cstring), 0, map_cap, e.temp_allocator) or_return
-			defer delete(entries)
-
-			for bucket_index in 0..<map_cap {
-				runtime.map_hash_is_valid(hs[bucket_index]) or_continue
-
-				key := (^cstring)(runtime.map_cell_index_dynamic(ks, info.map_info.ks, bucket_index))
-				append(&entries, Encoded_Entry_Fast(^cstring){
-					pre_key = pre_key(e, string(key^)),
-					key     = key,
-					val_idx = bucket_index,
-				})
-			}
-
-			slice.cold_sort_by_cmp(entries[:], proc(a, b: Encoded_Entry_Fast(^cstring)) -> slice.Ordering {
-				a, b := a, b
-				pre_cmp := slice.Ordering(bytes.compare(a.pre_key[:a.pre_key[9]], b.pre_key[:b.pre_key[9]]))
-				if pre_cmp != .Equal {
-					return pre_cmp
-				}
-
-				ab := transmute([]byte)string(a.key^)
-				bb := transmute([]byte)string(b.key^)
-				return slice.Ordering(bytes.compare(ab, bb))
+			slice.cold_sort_by_cmp(entries[:], proc(a, b: Encoded_String_Entry) -> slice.Ordering {
+				return _cbor_text_less(a.key, b.key)
 			})
 
 			for &entry in entries {
-				io.write_full(e.writer, entry.pre_key[:entry.pre_key[9]]) or_return
-				io.write_full(e.writer, transmute([]byte)string(entry.key^)) or_return
+				err_conv(_encode_text(e, entry.key)) or_return
 
 				value := rawptr(runtime.map_cell_index_dynamic(vs, info.map_info.vs, entry.val_idx))
 				marshal_into(e, any{ value, info.value.id }) or_return
@@ -428,11 +344,12 @@ _marshal_into_encoder :: proc(e: Encoder, v: any, ti: ^runtime.Type_Info) -> (er
 		}
 
 		field_name :: #force_inline proc(info: runtime.Type_Info_Struct, i: int) -> string {
-			if cbor_name := string(reflect.struct_tag_get(reflect.Struct_Tag(info.tags[i]), "cbor")); cbor_name != "" {
-				return cbor_name
-			} else {
-				return info.names[i]
+			if tag := info.tags[i]; len(tag) > 0 {
+				if cbor_name := string(reflect.struct_tag_get(reflect.Struct_Tag(tag), "cbor")); cbor_name != "" {
+					return cbor_name
+				}
 			}
+			return info.names[i]
 		}
 
 		marshal_entry :: #force_inline proc(e: Encoder, info: runtime.Type_Info_Struct, v: any, i: int) -> Marshal_Error {
@@ -440,19 +357,21 @@ _marshal_into_encoder :: proc(e: Encoder, v: any, ti: ^runtime.Type_Info) -> (er
 			data := rawptr(uintptr(v.data) + info.offsets[i])
 			field_any := any{data, id}
 			
-			if tag := string(reflect.struct_tag_get(reflect.Struct_Tag(info.tags[i]), "cbor_tag")); tag != "" {
-				if impl, ok := _tag_implementations_id[tag]; ok {
-					return impl->marshal(e, field_any)
-				}
+			if raw_tag := info.tags[i]; len(raw_tag) > 0 {
+				if tag := string(reflect.struct_tag_get(reflect.Struct_Tag(raw_tag), "cbor_tag")); tag != "" {
+					if impl, ok := _tag_implementations_id[tag]; ok {
+						return impl->marshal(e, field_any)
+					}
 
-				nr, ok := strconv.parse_u64_of_base(tag, 10)
-				if !ok { return .Invalid_CBOR_Tag }
-				
-				if impl, nok := _tag_implementations_nr[nr]; nok {
-					return impl->marshal(e, field_any)
+					nr, ok := strconv.parse_u64_of_base(tag, 10)
+					if !ok { return .Invalid_CBOR_Tag }
+
+					if impl, nok := _tag_implementations_nr[nr]; nok {
+						return impl->marshal(e, field_any)
+					}
+
+					err_conv(_encode_u64(e, nr, .Tag)) or_return
 				}
-				
-				err_conv(_encode_u64(e, nr, .Tag)) or_return
 			}
 
 			return marshal_into(e, field_any)
@@ -469,39 +388,30 @@ _marshal_into_encoder :: proc(e: Encoder, v: any, ti: ^runtime.Type_Info) -> (er
 
 		if .Deterministic_Map_Sorting in e.flags {
 			Name :: struct {
-				name:  []byte,
+				name:  string,
 				field: int,
 			}
-			entries := make([dynamic]Name, 0, n, e.temp_allocator) or_return
-			defer delete(entries)
-			defer for entry in entries {
-				delete(entry.name, e.temp_allocator)
-			}
+			stack_entries: [64]Name = ---
+			entries := stack_entries[:n] if n <= len(stack_entries) else (make([]Name, n, e.temp_allocator) or_return)
+			defer if n > len(stack_entries) { delete(entries, e.temp_allocator) }
 
+			k := 0
 			for _, i in info.names[:info.field_count] {
 				fname := field_name(info^, i)
 				if fname == "-" {
 					continue
 				}
-
-				key_builder := strings.builder_make(e.temp_allocator) or_return
-				if kerr := _encode_text(Encoder{e.flags, strings.to_stream(&key_builder), e.temp_allocator}, fname); kerr != nil {
-					strings.builder_destroy(&key_builder)
-					return err_conv(_builder_err(kerr))
-				}
-				if _, aerr := append(&entries, Name{key_builder.buf[:], i}); aerr != nil {
-					strings.builder_destroy(&key_builder)
-					return aerr
-				}
+				entries[k] = Name{fname, i}
+				k += 1
 			}
 
-			// Sort lexicographic on the bytes of the key.
-			slice.cold_sort_by_cmp(entries[:], proc(a, b: Name) -> slice.Ordering {
-				return slice.Ordering(bytes.compare(a.name, b.name))
+			// CBOR text headers are strictly monotonic in byte length under both deterministic and fixed-width int encoding.
+			slice.cold_sort_by_cmp(entries[:k], proc(a, b: Name) -> slice.Ordering {
+				return _cbor_text_less(a.name, b.name)
 			})
 
-			for entry in entries {
-				io.write_full(e.writer, entry.name) or_return
+			for entry in entries[:k] {
+				err_conv(_encode_text(e, entry.name)) or_return
 				marshal_entry(e, info^, v, entry.field) or_return
 			}
 		} else {
@@ -558,31 +468,15 @@ _marshal_into_encoder :: proc(e: Encoder, v: any, ti: ^runtime.Type_Info) -> (er
 
 	case ^runtime.Type_Info_Bit_Set:
 		// Convert the bit set storage to a native integer before encoding.
-		do_byte_swap := reflect.bit_set_is_big_endian(v) != (ODIN_ENDIAN == .Big)
-		switch ti.size * 8 {
-		case  0:
-			return _encode_u8(e.writer, 0)
-		case  8:
-			x := (^u8)(v.data)^
-			return _encode_u8(e.writer, x)
-		case 16:
-			x := (^u16)(v.data)^
-			if do_byte_swap { x = intrinsics.byte_swap(x) }
-			return err_conv(_encode_u16(e, x))
-		case 32:
-			x := (^u32)(v.data)^
-			if do_byte_swap { x = intrinsics.byte_swap(x) }
-			return err_conv(_encode_u32(e, x))
-		case 64:
-			x := (^u64)(v.data)^
-			if do_byte_swap { x = intrinsics.byte_swap(x) }
-			return err_conv(_encode_u64(e, x))
-		case 128:
-			x := (^u128)(v.data)^
-			if do_byte_swap { x = intrinsics.byte_swap(x) }
-			return err_conv(_encode_uint(e, _u128_to_u64(x) or_return))
-		case:
-			panic("unknown bit_size size")
+		swap := reflect.bit_set_is_big_endian(v) != (ODIN_ENDIAN == .Big)
+		switch ti.size {
+		case  0: return _encode_u8(e.writer, 0)
+		case  1: return _encode_u8(e.writer, (^u8)(v.data)^)
+		case  2: x := (^u16)(v.data)^;  return err_conv(_encode_u16(e, intrinsics.byte_swap(x) if swap else x))
+		case  4: x := (^u32)(v.data)^;  return err_conv(_encode_u32(e, intrinsics.byte_swap(x) if swap else x))
+		case  8: x := (^u64)(v.data)^;  return err_conv(_encode_u64(e, intrinsics.byte_swap(x) if swap else x))
+		case 16: x := (^u128)(v.data)^; return err_conv(_encode_uint(e, _u128_to_u64(intrinsics.byte_swap(x) if swap else x) or_return))
+		case:    panic("unknown bit_size size")
 		}
 	case ^runtime.Type_Info_Matrix:
 		count := (info.row_count if info.layout == .Row_Major else info.column_count) * info.elem_stride
@@ -595,7 +489,18 @@ _marshal_into_encoder :: proc(e: Encoder, v: any, ti: ^runtime.Type_Info) -> (er
 	return _unsupported(v, nil)
 }
 
-_marshal_elements :: proc(e: Encoder, data: rawptr, elem: ^runtime.Type_Info, elem_size, count: int) -> Marshal_Error {
+@(private)
+_cbor_text_less :: proc(a, b: string) -> slice.Ordering {
+	if len(a) != len(b) {
+		return .Less if len(a) < len(b) else .Greater
+	}
+	return slice.Ordering(bytes.compare(transmute([]byte)a, transmute([]byte)b))
+}
+
+_marshal_elements :: proc(e: Encoder, data: rawptr, elem: ^runtime.Type_Info, elem_size, count: int, bytes_as_blob := false) -> Marshal_Error {
+	if bytes_as_blob && elem.id == byte {
+		return err_conv(_encode_bytes(e, ([^]byte)(data)[:count]))
+	}
 	err_conv(_encode_u64(e, u64(count), .Array)) or_return
 
 	impl, has_impl := _tag_implementations_type[elem.id]

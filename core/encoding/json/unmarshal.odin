@@ -250,114 +250,69 @@ is_finite :: proc "contextless" (f: f64) -> bool {
 	return !math.is_nan(f) && !math.is_inf(f)
 }
 
-// Whether `i` is a value of the integer type `D`, so converting it loses nothing
-@(private)
-integer_fits :: proc "contextless" (i: $T, $D: typeid) -> bool where intrinsics.type_is_integer(D) {
-	when intrinsics.type_is_float(T) {
-		return f64(min(D)) <= f64(i) && f64(i) < f64(max(D)) + 1
-	} else when intrinsics.type_is_unsigned(T) {
-		return u128(i) <= u128(max(D))
-	} else when intrinsics.type_is_unsigned(D) {
-		return i >= 0 && u128(i) <= u128(max(D))
-	} else {
-		return i128(min(D)) <= i128(i) && i128(i) <= i128(max(D))
-	}
-}
-
 // With `fits_only`, an integer type is assigned only a value it holds unchanged
 @(private)
 assign_int :: proc(val: any, i: $T, fits_only := false) -> bool {
-	set :: #force_inline proc "contextless" (dst: ^$D, i: $T, fits_only: bool) -> bool {
-		if fits_only && !integer_fits(i, D) {
-			return false
-		}
-		dst^ = D(i)
-		return true
-	}
-
 	// `bit_field` is rejected to match marshal (a4b8c1ea1, 2024-02);
 	// integers only reached its backing after `type_info_core` began unwrapping `bit_field` (af6d2480f, 2024-04).
 	if _, is_bit_field := reflect.type_info_base(type_info_of(val.id)).variant.(^runtime.Type_Info_Bit_Field); is_bit_field {
 		return false
 	}
 	v := reflect.any_core(val)
-	switch &dst in v {
-	case i8:      return set(&dst, i, fits_only)
-	case i16:     return set(&dst, i, fits_only)
-	case i16le:   return set(&dst, i, fits_only)
-	case i16be:   return set(&dst, i, fits_only)
-	case i32:     return set(&dst, i, fits_only)
-	case i32le:   return set(&dst, i, fits_only)
-	case i32be:   return set(&dst, i, fits_only)
-	case i64:     return set(&dst, i, fits_only)
-	case i64le:   return set(&dst, i, fits_only)
-	case i64be:   return set(&dst, i, fits_only)
-	case i128:    return set(&dst, i, fits_only)
-	case i128le:  return set(&dst, i, fits_only)
-	case i128be:  return set(&dst, i, fits_only)
-	case u8:      return set(&dst, i, fits_only)
-	case u16:     return set(&dst, i, fits_only)
-	case u16le:   return set(&dst, i, fits_only)
-	case u16be:   return set(&dst, i, fits_only)
-	case u32:     return set(&dst, i, fits_only)
-	case u32le:   return set(&dst, i, fits_only)
-	case u32be:   return set(&dst, i, fits_only)
-	case u64:     return set(&dst, i, fits_only)
-	case u64le:   return set(&dst, i, fits_only)
-	case u64be:   return set(&dst, i, fits_only)
-	case u128:    return set(&dst, i, fits_only)
-	case u128le:  return set(&dst, i, fits_only)
-	case u128be:  return set(&dst, i, fits_only)
-	case int:     return set(&dst, i, fits_only)
-	case uint:    return set(&dst, i, fits_only)
-	case uintptr: return set(&dst, i, fits_only)
-	case:
-		is_bit_set_different_endian_to_platform :: proc(ti: ^runtime.Type_Info) -> bool {
-			if ti == nil {
-				return false
-			}
-			t := runtime.type_info_base(ti)
-			#partial switch info in t.variant {
-			case ^runtime.Type_Info_Integer:
-				switch info.endianness {
-				case .Platform: return false
-				case .Little:   return ODIN_ENDIAN != .Little
-				case .Big:      return ODIN_ENDIAN != .Big
+	ti := type_info_of(v.id)
+
+	swap: bool
+	x: u128
+	#partial switch t in ti.variant {
+	case ^runtime.Type_Info_Integer:
+		bits := uint(ti.size * 8)
+		if fits_only {
+			when intrinsics.type_is_unsigned(T) {
+				if bits < 128 {
+					hi := (u128(1) << (bits - (1 if t.signed else 0))) - 1
+					if u128(i) > hi {
+						return false
+					}
+				} else if t.signed && u128(i) > u128(max(i128)) {
+					return false
+				}
+			} else {
+				if !t.signed {
+					if i < 0 || (bits < 128 && u128(i) >= u128(1) << bits) {
+						return false
+					}
+				} else if bits < 128 {
+					lo := -(i128(1) << (bits - 1))
+					hi := (i128(1) << (bits - 1)) - 1
+					if i128(i) < lo || i128(i) > hi {
+						return false
+					}
 				}
 			}
+		}
+		x = u128(i)
+		swap = t.endianness != .Platform && (t.endianness == .Big) != (ODIN_ENDIAN == .Big)
+
+	case ^runtime.Type_Info_Bit_Set:
+		width := uint(t.upper - t.lower + 1)
+		if width < 128 && u128(i) >> width != 0 {
 			return false
 		}
+		x = u128(i)
+		swap = reflect.bit_set_is_big_endian(v) != (ODIN_ENDIAN == .Big)
 
-		ti := type_info_of(v.id)
-		if info, ok := ti.variant.(^runtime.Type_Info_Bit_Set); ok {
-			width := uint(info.upper - info.lower + 1)
-			if width < 128 && u128(i) >> width != 0 {
-				return false
-			}
-			do_byte_swap := is_bit_set_different_endian_to_platform(info.underlying)
-			switch ti.size * 8 {
-			case 0: // no-op.
-			case 8:
-				x := (^u8)(v.data)
-				x^ = u8(i)
-			case 16:
-				x := (^u16)(v.data)
-				x^ = do_byte_swap ? intrinsics.byte_swap(u16(i)) : u16(i)
-			case 32:
-				x := (^u32)(v.data)
-				x^ = do_byte_swap ? intrinsics.byte_swap(u32(i)) : u32(i)
-			case 64:
-				x := (^u64)(v.data)
-				x^ = do_byte_swap ? intrinsics.byte_swap(u64(i)) : u64(i)
-			case 128:
-				x := (^u128)(v.data)
-				x^ = do_byte_swap ? intrinsics.byte_swap(u128(i)) : u128(i)
-			case:
-				return false
-			}
-			return true
-		}
+	case:
 		return false
+	}
+
+	switch ti.size {
+	case 0:
+	case 1:  (^u8)(v.data)^   = u8(x)
+	case 2:  (^u16)(v.data)^  = intrinsics.byte_swap(u16(x)) if swap else u16(x)
+	case 4:  (^u32)(v.data)^  = intrinsics.byte_swap(u32(x)) if swap else u32(x)
+	case 8:  (^u64)(v.data)^  = intrinsics.byte_swap(u64(x)) if swap else u64(x)
+	case 16: (^u128)(v.data)^ = intrinsics.byte_swap(x)      if swap else x
+	case:    return false
 	}
 	return true
 }
@@ -649,12 +604,7 @@ unmarshal_string_token :: proc(p: ^Parser, val: any, token: Token, ti: ^reflect.
 			u, uok := parse_unsigned_integer(str)
 			return uok && assign_int(val, u, .Disallow_Integer_Wrap in p.flags), nil
 		}
-		if assign_int(val, i, .Disallow_Integer_Wrap in p.flags) {
-			return true, nil
-		}
-		if assign_float(val, i) {
-			return true, nil
-		}
+		return assign_int(val, i, .Disallow_Integer_Wrap in p.flags), nil
 	case ^reflect.Type_Info_Float:
 		f: f64
 		#partial switch number_text_kind(str, p.spec) {
@@ -667,12 +617,7 @@ unmarshal_string_token :: proc(p: ^Parser, val: any, token: Token, ti: ^reflect.
 		case:
 			return false, nil
 		}
-		if assign_int(val, f) {
-			return true, nil
-		}
-		if assign_float(val, f) {
-			return true, nil
-		}
+		return assign_float(val, f), nil
 	}
 
 	return false, nil
@@ -885,6 +830,12 @@ unmarshal_scalar :: proc(p: ^Parser, v: any, id: typeid, ti: ^reflect.Type_Info)
 
 	case .Integer:
 		advance_token(p)
+		if _, is_float := ti.variant.(^reflect.Type_Info_Float); is_float {
+			if assign_float_text(v, token.text) {
+				return
+			}
+			return UNSUPPORTED_TYPE
+		}
 		fits_only := .Disallow_Integer_Wrap in p.flags
 		i, iok := parse_integer(token.text)
 		switch {
@@ -1354,7 +1305,11 @@ unmarshal_struct_field :: proc(key: string, ti: ^reflect.Type_Info, fields: #soa
 	} else {
 		for field_idx in 0..<len(fields) {
 			if field_idx == json_resolved^ {
-				json_names[field_idx], _ = #force_inline json_name_from_tag_value(reflect.struct_tag_get(fields[field_idx].tag, "json"))
+				if len(fields[field_idx].tag) > 0 {
+					json_names[field_idx], _ = #force_inline json_name_from_tag_value(reflect.struct_tag_get(fields[field_idx].tag, "json"))
+				} else {
+					json_names[field_idx] = ""
+				}
 				json_resolved^ += 1
 			}
 			if key == json_names[field_idx] && key != "-" {

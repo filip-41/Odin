@@ -405,7 +405,8 @@ _decode_bytes :: proc(d: Decoder, add: Add, type: Major = .Bytes, allocator := c
 	
 	buf := strings.builder_make(0, scap, allocator, loc) or_return
 	defer if err != nil { strings.builder_destroy(&buf) }
-	buf_stream := strings.to_stream(&buf)
+
+	max_chunk := (d.max_pre_alloc if d.max_pre_alloc > 0 else DEFAULT_MAX_PRE_ALLOC) if .Trusted_Input not_in d.flags else max(int)
 
 	if n == -1 {
 		indefinite_loop: for {
@@ -419,7 +420,7 @@ _decode_bytes :: proc(d: Decoder, add: Add, type: Major = .Bytes, allocator := c
 					return nil, .Nested_Indefinite_Length
 				}
 				reserve(&buf.buf, len(buf.buf) + iter_cap) or_return
-				_copy_into_builder(buf_stream, d.reader, iter_n) or_return
+				_read_into_builder(&buf, d.reader, iter_n, max_chunk) or_return
 
 			case .Other:
 				if add != .Break { return nil, .Bad_Argument }
@@ -430,7 +431,7 @@ _decode_bytes :: proc(d: Decoder, add: Add, type: Major = .Bytes, allocator := c
 			}
 		}
 	} else {
-		_copy_into_builder(buf_stream, d.reader, n) or_return
+		_read_into_builder(&buf, d.reader, n, max_chunk) or_return
 	}
 
 	// Write zero byte so this can be converted to cstring.
@@ -443,9 +444,26 @@ _decode_bytes :: proc(d: Decoder, add: Add, type: Major = .Bytes, allocator := c
 	return
 }
 
-_copy_into_builder :: proc(w: io.Writer, r: io.Reader, n: int) -> Decode_Error {
-	_, err := io.copy_n(w, r, i64(n))
-	return _builder_err(Decode_Error(err))
+_read_into_builder :: proc(buf: ^strings.Builder, r: io.Reader, n: int, max_chunk: int) -> Decode_Error {
+	if n == 0 {
+		return nil
+	}
+	rem := n
+	for rem > 0 {
+		chunk := min(rem, max_chunk)
+		old := len(buf.buf)
+		non_zero_resize(&buf.buf, old + chunk) or_return
+		got, rerr := io.read_full(r, buf.buf[old : old+chunk])
+		if rerr != nil {
+			resize(&buf.buf, old + got)
+			if rerr == .EOF && rem < n {
+				return .Unexpected_EOF
+			}
+			return Decode_Error(rerr)
+		}
+		rem -= chunk
+	}
+	return nil
 }
 
 _encode_bytes :: proc(e: Encoder, val: Bytes, major: Major = .Bytes) -> (err: Encode_Error) {
@@ -661,10 +679,9 @@ _encode_tag :: proc(e: Encoder, val: Tag) -> Encode_Error {
 }
 
 _decode_simple :: proc(r: io.Reader) -> (v: Simple, err: Decode_Error) {
-	buf: [1]byte = ---
-	io.read_full(r, buf[:]) or_return
-	if buf[0] < 32 { return 0, .Bad_Argument }
-	return Simple(buf[0]), nil
+	b := _decode_u8(r) or_return
+	if b < 32 { return 0, .Bad_Argument }
+	return Simple(b), nil
 }
 
 _encode_simple :: proc(w: io.Writer, v: Simple) -> (err: Encode_Error) {
@@ -692,25 +709,15 @@ _decode_tiny_simple :: proc(add: Add) -> (Simple, Decode_Data_Error) {
 }
 
 _decode_f16 :: proc(r: io.Reader) -> (v: f16, err: io.Error) {
-	bytes: [2]byte = ---
-	io.read_full(r, bytes[:]) or_return
-	n := endian.unchecked_get_u16be(bytes[:])
-	return transmute(f16)n, nil
+	return transmute(f16)(_decode_u16(r) or_return), nil
 }
 
-_encode_f16 :: proc(w: io.Writer, v: f16) -> (err: io.Error) {
-	bytes: [3]byte = ---
-	bytes[0] = u8(Header.F16)
-	endian.unchecked_put_u16be(bytes[1:], transmute(u16)v)
-	_, err = io.write_full(w, bytes[:])
-	return
+_encode_f16 :: proc(w: io.Writer, v: f16) -> io.Error {
+	return _encode_u16_exact(w, transmute(u16)v, .Other)
 }
 
 _decode_f32 :: proc(r: io.Reader) -> (v: f32, err: io.Error) {
-	bytes: [4]byte = ---
-	io.read_full(r, bytes[:]) or_return
-	n := endian.unchecked_get_u32be(bytes[:])
-	return transmute(f32)n, nil
+	return transmute(f32)(_decode_u32(r) or_return), nil
 }
 
 _encode_f32 :: proc(e: Encoder, v: f32) -> io.Error {
@@ -720,19 +727,12 @@ _encode_f32 :: proc(e: Encoder, v: f32) -> io.Error {
 	return _encode_f32_exact(e.writer, v)
 }
 
-_encode_f32_exact :: proc(w: io.Writer, v: f32) -> (err: io.Error) {
-	bytes: [5]byte = ---
-	bytes[0] = u8(Header.F32)
-	endian.unchecked_put_u32be(bytes[1:], transmute(u32)v)
-	_, err = io.write_full(w, bytes[:])
-	return
+_encode_f32_exact :: proc(w: io.Writer, v: f32) -> io.Error {
+	return _encode_u32_exact(w, transmute(u32)v, .Other)
 }
 
 _decode_f64 :: proc(r: io.Reader) -> (v: f64, err: io.Error) {
-	bytes: [8]byte = ---
-	io.read_full(r, bytes[:]) or_return
-	n := endian.unchecked_get_u64be(bytes[:])
-	return transmute(f64)n, nil
+	return transmute(f64)(_decode_u64(r) or_return), nil
 }
 
 _encode_f64 :: proc(e: Encoder, v: f64) -> io.Error {
@@ -742,20 +742,13 @@ _encode_f64 :: proc(e: Encoder, v: f64) -> io.Error {
 	return _encode_f64_exact(e.writer, v)
 }
 
-_encode_f64_exact :: proc(w: io.Writer, v: f64) -> (err: io.Error) {
-	bytes: [9]byte = ---
-	bytes[0] = u8(Header.F64)
-	endian.unchecked_put_u64be(bytes[1:], transmute(u64)v)
-	_, err = io.write_full(w, bytes[:])
-	return
+_encode_f64_exact :: proc(w: io.Writer, v: f64) -> io.Error {
+	return _encode_u64_exact(w, transmute(u64)v, .Other)
 }
 
-_encode_bool :: proc(w: io.Writer, v: bool) -> (err: io.Error) {
-	switch v {
-	case true:  _, err = io.write_full(w, {u8(Header.True )}); return
-	case false: _, err = io.write_full(w, {u8(Header.False)}); return
-	case:       unreachable()
-	}
+_encode_bool :: proc(w: io.Writer, v: bool) -> io.Error {
+	_, err := io.write_full(w, {u8(Header.True if v else Header.False)})
+	return err
 }
 
 _encode_undefined :: proc(w: io.Writer) -> io.Error {
@@ -793,29 +786,29 @@ encode_stream_map_entry :: proc(e: Encoder, key: Value, val: Value) -> Encode_Er
 	return encode(e, val)
 }
 
+@(private)
+_decode_len_raw :: proc(d: Decoder, add: Add) -> (n: int, err: Decode_Error) {
+	if add == .Length_Unknown {
+		if .Disallow_Streaming in d.flags {
+			return -1, .Disallowed_Streaming
+		}
+		return -1, nil
+	}
+	_n := _decode_uint_as_u64(d.reader, add) or_return
+	if _n > u64(max(int)) { return -1, .Length_Too_Big }
+	return int(_n), nil
+}
+
 // For `Bytes` and `Text` strings: Decodes the number of items the header says follows.
 // If the number is not specified -1 is returned and streaming should be initiated.
 // A suitable starting capacity is also returned for a buffer that is allocated up the stack.
 _decode_len_str :: proc(d: Decoder, add: Add) -> (n: int, scap: int, err: Decode_Error) {
-	if add == .Length_Unknown {
-		if .Disallow_Streaming in d.flags {
-			return -1, -1, .Disallowed_Streaming
-		}
-		return -1, INITIAL_STREAMED_BYTES_CAPACITY, nil
-	}
-
-	_n := _decode_uint_as_u64(d.reader, add) or_return
-	if _n > u64(max(int)) { return -1, -1, .Length_Too_Big }
-	n = int(_n)
-
-	scap = n + 1 // Space for zero byte.
-	if scap < 0 {
-		scap = n
-	}
+	n = _decode_len_raw(d, add) or_return
+	if n < 0 { return -1, INITIAL_STREAMED_BYTES_CAPACITY, nil }
+	scap = n + 1 if n < max(int) else n // Space for zero byte.
 	if .Trusted_Input not_in d.flags {
 		scap = min(d.max_pre_alloc, scap)
 	}
-
 	return
 }
 
@@ -823,23 +816,13 @@ _decode_len_str :: proc(d: Decoder, add: Add) -> (n: int, scap: int, err: Decode
 // If the number is not specified -1 is returned and streaming should be initiated.
 // A suitable starting capacity is also returned for a buffer that is allocated up the stack.
 _decode_len_container :: proc(d: Decoder, add: Add, elem_size := size_of(Value)) -> (n: int, scap: int, err: Decode_Error) {
-	if add == .Length_Unknown {
-		if .Disallow_Streaming in d.flags {
-			return -1, -1, .Disallowed_Streaming
-		}
-		return -1, INITIAL_STREAMED_CONTAINER_CAPACITY, nil
-	}
-
-	_n := _decode_uint_as_u64(d.reader, add) or_return
-	if _n > u64(max(int)) { return -1, -1, .Length_Too_Big }
-	n = int(_n)
-
+	n = _decode_len_raw(d, add) or_return
+	if n < 0 { return -1, INITIAL_STREAMED_CONTAINER_CAPACITY, nil }
 	scap = n
 	if .Trusted_Input not_in d.flags {
 		// NOTE: if this is a map it will be twice this.
 		scap = min(d.max_pre_alloc / max(elem_size, 1), scap)
 	}
-
 	return
 }
 
@@ -856,18 +839,11 @@ _encode_deterministic_uint :: proc {
 }
 
 _encode_deterministic_u16 :: proc(w: io.Writer, v: u16, major: Major = .Unsigned) -> Encode_Error {
-	switch {
-	case v <= u16(max(u8)): return _encode_u8(w, u8(v), major)
-	case:                   return _encode_u16_exact(w, v, major)
-	}
+	return _encode_deterministic_u64(w, u64(v), major)
 }
 
 _encode_deterministic_u32 :: proc(w: io.Writer, v: u32, major: Major = .Unsigned) -> Encode_Error {
-	switch {
-	case v <= u32(max(u8)):  return _encode_u8(w, u8(v), major)
-	case v <= u32(max(u16)): return _encode_u16_exact(w, u16(v), major)
-	case:                    return _encode_u32_exact(w, u32(v), major)
-	}
+	return _encode_deterministic_u64(w, u64(v), major)
 }
 
 _encode_deterministic_u64 :: proc(w: io.Writer, v: u64, major: Major = .Unsigned) -> Encode_Error {
@@ -875,18 +851,13 @@ _encode_deterministic_u64 :: proc(w: io.Writer, v: u64, major: Major = .Unsigned
 	case v <= u64(max(u8)):  return _encode_u8(w, u8(v), major)
 	case v <= u64(max(u16)): return _encode_u16_exact(w, u16(v), major)
 	case v <= u64(max(u32)): return _encode_u32_exact(w, u32(v), major)
-	case:                    return _encode_u64_exact(w, u64(v), major)
+	case:                    return _encode_u64_exact(w, v, major)
 	}
 }
 
 _encode_deterministic_u128 :: proc(w: io.Writer, v: u128, major: Major = .Unsigned) -> Encode_Error {
-	switch {
-	case v <= u128(max(u8)):  return _encode_u8(w, u8(v), major)
-	case v <= u128(max(u16)): return _encode_u16_exact(w, u16(v), major)
-	case v <= u128(max(u32)): return _encode_u32_exact(w, u32(v), major)
-	case v <= u128(max(u64)): return _encode_u64_exact(w, u64(v), major)
-	case:                     return .Int_Too_Big
-	}
+	if v > u128(max(u64)) { return .Int_Too_Big }
+	return _encode_deterministic_u64(w, u64(v), major)
 }
 
 // A Deterministic float is a float in the smallest type that stays the same after down casting.

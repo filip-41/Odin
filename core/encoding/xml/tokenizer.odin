@@ -13,7 +13,9 @@ package encoding_xml
 */
 
 
+import "base:intrinsics"
 import "core:fmt"
+import "core:simd"
 import "core:unicode/utf8"
 import "core:strings"
 
@@ -105,37 +107,73 @@ init :: proc(t: ^Tokenizer, src: string, path: string, err: Error_Handler = defa
 }
 
 @(private)
+has_any_lane :: #force_inline proc "contextless" (v: simd.u8x16) -> bool {
+	when ODIN_ARCH == .arm64 || ODIN_ARCH == .arm32 {
+		return simd.reduce_max(v) != 0
+	} else {
+		return transmute(u16)simd.extract_msbs(v) != 0
+	}
+}
+
+@(private)
+set_offset :: #force_inline proc(t: ^Tokenizer, pos: int) {
+	t.read_offset = pos
+	t.ch = 0
+	advance_rune(t)
+}
+
+@(private)
 normalize_input :: proc(buf: []u8) -> (length: int, illegal: rune, ok: bool) {
 	w, r := 0, 0
 	n := len(buf)
-	#no_bounds_check for r < n {
-		c := buf[r]
-		switch {
-		case c >= 0x20 && c < utf8.RUNE_SELF, c == '\n', c == '\t':
-			if w != r {
-				buf[w] = c
+	#no_bounds_check loop: for r < n {
+		when simd.HAS_HARDWARE_SIMD {
+			p := raw_data(buf)
+			for r + 16 <= n {
+				v := intrinsics.unaligned_load(cast(^simd.u8x16)p[r:])
+				ctrl := simd.lanes_lt(v, simd.u8x16(0x20))
+				ok_ctrl := simd.bit_or(simd.lanes_eq(v, simd.u8x16('\n')), simd.lanes_eq(v, simd.u8x16('\t')))
+				if has_any_lane(simd.bit_or(ctrl &~ ok_ctrl, simd.lanes_ge(v, simd.u8x16(utf8.RUNE_SELF)))) {
+					break
+				}
+				if w != r {
+					intrinsics.unaligned_store(cast(^simd.u8x16)p[w:], v)
+				}
+				r += 16
+				w += 16
 			}
-			r += 1
-			w += 1
-		case c == '\r':
-			buf[w] = '\n'
-			r += 1
-			w += 1
-			if r < n && buf[r] == '\n' {
+		}
+		for r < n {
+			c := buf[r]
+			switch {
+			case c >= 0x20 && c < utf8.RUNE_SELF, c == '\n', c == '\t':
+				if w != r {
+					buf[w] = c
+				}
 				r += 1
+				w += 1
+			case c == '\r':
+				buf[w] = '\n'
+				r += 1
+				w += 1
+				if r < n && buf[r] == '\n' {
+					r += 1
+				}
+				continue loop
+			case c < 0x20:
+				return w, rune(c), false
+			case:
+				ch, size := utf8.decode_rune(buf[r:])
+				if ch == utf8.RUNE_ERROR && size == 1 || ch == 0xfffe || ch == 0xffff {
+					return w, ch, false
+				}
+				if w != r {
+					copy(buf[w:], buf[r:][:size])
+				}
+				r += size
+				w += size
+				continue loop
 			}
-		case c < 0x20:
-			return w, rune(c), false
-		case:
-			ch, size := utf8.decode_rune(buf[r:])
-			if ch == utf8.RUNE_ERROR && size == 1 || ch == 0xfffe || ch == 0xffff {
-				return w, ch, false
-			}
-			if w != r {
-				copy(buf[w:], buf[r:][:size])
-			}
-			r += size
-			w += size
 		}
 	}
 	return w, 0, true
@@ -241,9 +279,7 @@ jump_to :: proc(t: ^Tokenizer, offset: int) {
 		t.line_count += lines
 		t.line_offset = t.offset + strings.last_index_byte(skipped, '\n') + 1
 	}
-	t.read_offset = offset
-	t.ch = 0
-	advance_rune(t)
+	set_offset(t, offset)
 }
 
 peek_byte :: proc(t: ^Tokenizer, offset := 0) -> byte {
@@ -267,16 +303,38 @@ expect_no_space :: proc(t: ^Tokenizer) -> (err: Error) {
 	return .None
 }
 
-@(optimization_mode="favor_size")
-skip_whitespace :: proc(t: ^Tokenizer) {
-	for {
-		switch t.ch {
-		case ' ', '\t', '\r', '\n':
-			advance_rune(t)
+@(private, rodata)
+ASCII_IDENT_TABLE := [128]bool{
+	'A'..='Z' = true,
+	'a'..='z' = true,
+	'0'..='9' = true,
+	'_'       = true,
+	':'       = true,
+	'-'       = true,
+	'.'       = true,
+}
+
+skip_whitespace :: proc(t: ^Tokenizer) #no_bounds_check {
+	if !is_space(t.ch) {
+		return
+	}
+	src := t.src
+	n := len(src)
+	i := t.offset
+	for i < n {
+		switch src[i] {
+		case ' ', '\t', '\r':
+			i += 1
+		case '\n':
+			i += 1
+			t.line_count += 1
+			t.line_offset = i
 		case:
+			set_offset(t, i)
 			return
 		}
 	}
+	set_offset(t, n)
 }
 
 @(optimization_mode="favor_size")
@@ -304,9 +362,21 @@ is_valid_identifier_rune :: proc(r: rune) -> bool {
 	return is_letter(r)
 }
 
-scan_identifier :: proc(t: ^Tokenizer) -> string {
+scan_identifier :: proc(t: ^Tokenizer) -> string #no_bounds_check {
 	offset := t.offset
-
+	src := t.src
+	n := len(src)
+	i := offset
+	for i < n {
+		c := src[i]
+		if c >= utf8.RUNE_SELF || !ASCII_IDENT_TABLE[c] {
+			break
+		}
+		i += 1
+	}
+	if i != offset {
+		set_offset(t, i)
+	}
 	for is_valid_identifier_rune(t.ch) {
 		advance_rune(t)
 	}
@@ -325,30 +395,98 @@ scan_identifier :: proc(t: ^Tokenizer) -> string {
 */
 scan_comment :: proc(t: ^Tokenizer) -> (comment: string, err: Error) {
 	offset := t.offset
+	idx := strings.index(t.src[offset:], "--")
+	if idx < 0 {
+		jump_to(t, len(t.src))
+		error(t, offset, "[parse] Comment was not terminated\n")
+		return "", .Unclosed_Comment
+	}
+	end := offset + idx
+	if end + 2 >= len(t.src) || t.src[end + 2] != '>' {
+		jump_to(t, end + 1)
+		error(t, end, "Invalid -- sequence in comment.\n")
+		return "", .Invalid_Sequence_In_Comment
+	}
+	jump_to(t, end + 3)
+	return string(t.src[offset : end]), .None
+}
 
-	for {
-		advance_rune(t)
-		ch := t.ch
+// Fast single-pass body scanner for normalized XML documents.
+@(private)
+scan_body_fast :: proc(t: ^Tokenizer, stop_at_comments: bool) -> (has_special: bool, err: Error) #no_bounds_check {
+	src := t.src
+	n := len(src)
+	i := t.offset
 
-		if ch < 0 {
-			error(t, offset, "[parse] Comment was not terminated\n")
-			return "", .Unclosed_Comment
-		}
-
-		if string(t.src[t.offset - 1:][:2]) == "--" {
-			if peek_byte(t) == '>' {
-				break
-			} else {
-				error(t, t.offset - 1, "Invalid -- sequence in comment.\n")
-				return "", .Invalid_Sequence_In_Comment
+	loop: for {
+		when simd.HAS_HARDWARE_SIMD {
+			p := raw_data(src)
+			lt_v:  simd.u8x16 = '<'
+			rb_v:  simd.u8x16 = ']'
+			amp_v: simd.u8x16 = '&'
+			nl_v:  simd.u8x16 = '\n'
+			for i + 16 <= n {
+				v := intrinsics.unaligned_load(cast(^simd.u8x16)p[i:])
+				m := simd.bit_or(
+					simd.bit_or(simd.lanes_eq(v, lt_v), simd.lanes_eq(v, rb_v)),
+					simd.bit_or(simd.lanes_eq(v, amp_v), simd.lanes_eq(v, nl_v)),
+				)
+				if has_any_lane(m) {
+					break
+				}
+				i += 16
 			}
 		}
+
+		for i < n {
+			switch src[i] {
+			case '<':
+				rest := src[i:]
+				if strings.has_prefix(rest, CDATA_START) {
+					has_special = true
+					set_offset(t, i)
+					skip_cdata(t) or_return
+					i = t.offset
+					continue loop
+				} else if !stop_at_comments && strings.has_prefix(rest, COMMENT_START) {
+					has_special = true
+					set_offset(t, i + len(COMMENT_START))
+					_ = scan_comment(t) or_return
+					i = t.offset
+					continue loop
+				}
+				set_offset(t, i)
+				return has_special, .None
+
+			case ']':
+				if strings.has_prefix(src[i:], CDATA_END) {
+					set_offset(t, i)
+					error(t, t.offset, "[scan_string] `]]>` is not allowed in text\n")
+					return false, .Unexpected_Token
+				}
+				i += 1
+				continue loop
+
+			case '&':
+				has_special = true
+				i += 1
+				continue loop
+
+			case '\n':
+				i += 1
+				t.line_count += 1
+				t.line_offset = i
+				continue loop
+
+			case:
+				i += 1
+			}
+		}
+
+		set_offset(t, n)
+		error(t, t.offset, "[scan_string] Premature end of file.\n")
+		return false, .Premature_EOF
 	}
-
-	expect(t, .Dash)
-	expect(t, .Gt)
-
-	return string(t.src[offset : t.offset - 3]), .None
 }
 
 // Skip CDATA
@@ -414,18 +552,7 @@ scan_string :: proc(t: ^Tokenizer, offset: int, close: rune = '<', consume_close
 	}
 
 	// Strip trailing whitespace.
-	lit := string(t.src[offset : t.offset])
-
-	end := len(lit)
-	eat: for ; end > 0; end -= 1 {
-		ch := lit[end - 1]
-		switch ch {
-		case ' ', '\t', '\r', '\n':
-		case:
-			break eat
-		}
-	}
-	lit = lit[:end]
+	lit := strings.trim_right(string(t.src[offset : t.offset]), " \t\r\n")
 
 	if consume_close {
 		advance_rune(t)

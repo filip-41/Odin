@@ -295,17 +295,23 @@ parse_bytes :: proc(data: []u8, options := DEFAULT_OPTIONS, path := "", error_ha
 
 			} else if open.kind == .Slash {
 				// Close tag.
-				expect_no_space(t) or_return
-				ident := expect(t, .Ident) or_return
-				_      = expect(t, .Gt)    or_return
+				expected := doc.elements[element].ident if depth > 0 else ""
+				rest := t.src[t.offset:]
+				if depth > 0 && len(rest) > len(expected) && rest[:len(expected)] == expected && rest[len(expected)] == '>' {
+					set_offset(t, t.offset + len(expected) + 1)
+				} else {
+					expect_no_space(t) or_return
+					ident := expect(t, .Ident) or_return
+					_      = expect(t, .Gt)    or_return
 
-				if depth == 0 {
-					error(t, lt_offset, "Closing tag without a start tag: %v\n", ident.text)
-					return doc, .Mismatched_Closing_Tag
-				}
-				if doc.elements[element].ident != ident.text {
-					error(t, t.offset, "Mismatched Closing Tag. Expected %v, got %v\n", doc.elements[element].ident, ident.text)
-					return doc, .Mismatched_Closing_Tag
+					if depth == 0 {
+						error(t, lt_offset, "Closing tag without a start tag: %v\n", ident.text)
+						return doc, .Mismatched_Closing_Tag
+					}
+					if doc.elements[element].ident != ident.text {
+						error(t, t.offset, "Mismatched Closing Tag. Expected %v, got %v\n", doc.elements[element].ident, ident.text)
+						return doc, .Mismatched_Closing_Tag
+					}
 				}
 				parent  = doc.elements[element].parent
 				element = parent
@@ -529,27 +535,15 @@ parse_attribute :: proc(doc: ^Document) -> (attr: Attribute, offset: int, err: E
 	t := doc.tokenizer
 
 	value: string
-	attr.key, value, offset = scan_attribute(t)               or_return
-	attr.val                = decode_attribute_value(doc, value) or_return
+	needs_decode: bool
+	attr.key, value, offset, needs_decode = scan_attribute(t, .Trim_Whitespace in doc.options.flags) or_return
+	attr.val = decode_attribute_value(doc, value) or_return if needs_decode else value
 	return attr, offset, .None
 }
 
 @(private)
 decode_attribute_value :: proc(doc: ^Document, raw: string) -> (decoded: string, err: Error) {
 	collapse := .Trim_Whitespace in doc.options.flags
-	needs    := strings.index_byte(raw, '&') >= 0
-	if !needs {
-		for c in transmute([]u8)raw {
-			if c == '\t' || c == '\n' || c == '\r' || (collapse && c == ' ') {
-				needs = true
-				break
-			}
-		}
-	}
-	if !needs {
-		return raw, .None
-	}
-
 	options := entity_options(doc)
 	options += {.Collapse_Whitespace} if collapse else {.Normalize_Attribute}
 	start := int(uintptr(raw_data(raw)) - uintptr(raw_data(doc.tokenizer.src)))
@@ -557,7 +551,7 @@ decode_attribute_value :: proc(doc: ^Document, raw: string) -> (decoded: string,
 }
 
 @(private)
-scan_attribute :: proc(t: ^Tokenizer) -> (key: string, value: string, offset: int, err: Error) {
+scan_attribute :: proc(t: ^Tokenizer, collapse := false) -> (key: string, value: string, offset: int, needs_decode: bool, err: Error) #no_bounds_check {
 	key_token := expect(t, .Ident) or_return
 	_          = expect(t, .Eq)    or_return
 	skip_whitespace(t)
@@ -568,22 +562,35 @@ scan_attribute :: proc(t: ^Tokenizer) -> (key: string, value: string, offset: in
 	quote := t.ch
 	if quote != '"' && quote != '\'' {
 		error(t, t.offset, "Expected a quoted attribute value\n")
-		return key, "", offset, .Unexpected_Token
+		return key, "", offset, false, .Unexpected_Token
 	}
 	start := t.offset + 1
 	end   := strings.index_byte(t.src[start:], u8(quote))
 	if end < 0 {
 		error(t, t.offset, "Attribute value was not terminated\n")
-		return key, "", offset, .Premature_EOF
+		return key, "", offset, false, .Premature_EOF
 	}
 	value = t.src[start:][:end]
-	if lt := strings.index_byte(value, '<'); lt >= 0 {
-		jump_to(t, start + lt)
-		error(t, t.offset, "`<` is not allowed in an attribute value\n")
-		return key, value, offset, .Invalid_Tag_Value
+	for i := 0; i < len(value); i += 1 {
+		switch value[i] {
+		case '<':
+			set_offset(t, start + i)
+			error(t, t.offset, "`<` is not allowed in an attribute value\n")
+			return key, value, offset, false, .Invalid_Tag_Value
+		case '&', '\t', '\r':
+			needs_decode = true
+		case '\n':
+			needs_decode = true
+			t.line_count += 1
+			t.line_offset = start + i + 1
+		case ' ':
+			if collapse {
+				needs_decode = true
+			}
+		}
 	}
-	jump_to(t, start + end + 1)
-	return key, value, offset, .None
+	set_offset(t, start + end + 1)
+	return key, value, offset, needs_decode, .None
 }
 
 check_duplicate_attributes :: proc(t: ^Tokenizer, attribs: Attributes, attr: Attribute, offset: int) -> (err: Error) {
@@ -600,6 +607,7 @@ parse_attributes :: proc(doc: ^Document, attribs: ^Attributes) -> (err: Error) {
 	assert(doc != nil)
 	context.allocator = doc.allocator
 	t := doc.tokenizer
+	collapse := .Trim_Whitespace in doc.options.flags
 
 	MAP_FROM :: 32
 	keys: map[string]struct{}
@@ -608,14 +616,15 @@ parse_attributes :: proc(doc: ^Document, attribs: ^Attributes) -> (err: Error) {
 	// PERF: Hot
 	for {
 		space := is_space(t.ch)
-		if peek(t).kind != .Ident {
+		skip_whitespace(t)
+		if !is_letter(t.ch) {
 			break
 		}
 		if !space {
 			error(t, t.offset, "Expected whitespace before an attribute\n")
 			return .Unexpected_Token
 		}
-		key, value, offset := scan_attribute(t) or_return
+		key, value, offset, needs_decode := scan_attribute(t, collapse) or_return
 		if len(attribs^) < MAP_FROM {
 			check_duplicate_attributes(t, attribs^, Attribute{key = key}, offset) or_return
 		} else {
@@ -636,7 +645,7 @@ parse_attributes :: proc(doc: ^Document, attribs: ^Attributes) -> (err: Error) {
 				return .Duplicate_Attribute
 			}
 		}
-		val := decode_attribute_value(doc, value) or_return
+		val := decode_attribute_value(doc, value) or_return if needs_decode else value
 
 		if attribs^ == nil {
 			attribs^ = make_dynamic_array(Attributes, doc.extra_strings_allocator)
@@ -645,8 +654,6 @@ parse_attributes :: proc(doc: ^Document, attribs: ^Attributes) -> (err: Error) {
 			return .Allocation_Failed
 		}
 	}
-
-	skip_whitespace(t)
 
 	return .None
 }
@@ -668,7 +675,7 @@ parse_prologue :: proc(doc: ^Document) -> (err: Error) {
 			error(t, t.offset, "[parse_prologue] Expected whitespace\n")
 			return .Invalid_Prolog
 		}
-		key, val, key_offset := scan_attribute(t) or_return
+		key, val, key_offset, _ := scan_attribute(t) or_return
 
 		switch {
 		case key == "version" && step == 0:
@@ -876,14 +883,14 @@ parse_body :: proc(doc: ^Document, element: Element_ID, opts: Options) -> (err: 
 
 	start := t.offset
 	stop_at_comments := .Intern_Comments in opts.flags && .Keep_Tag_Body_Comments not_in opts.flags
-	_ = scan_string(t, start, stop_at_comments=stop_at_comments) or_return
+	has_special := scan_body_fast(t, stop_at_comments) or_return
 
 	body_text := t.src[start:t.offset]
 	if .Trim_Whitespace in opts.flags {
 		body_text = strings.trim_right(body_text, " \t\r\n")
 	}
 
-	if strings.index_byte(body_text, '&') >= 0 || strings.index_byte(body_text, '<') >= 0 {
+	if has_special {
 		decode_opts := entity_options(doc)
 		if .Keep_Tag_Body_Comments in opts.flags {
 			decode_opts += {.Keep_Comments}

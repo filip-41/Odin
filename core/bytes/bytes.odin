@@ -768,7 +768,7 @@ last_index_any :: proc(s, chars: []byte) -> int {
 	return -1
 }
 
-count :: proc(s, substr: []byte) -> int {
+count :: proc(s, substr: []byte) -> int #no_bounds_check {
 	if len(substr) == 0 { // special case
 		return rune_count(s) + 1
 	}
@@ -781,7 +781,23 @@ count :: proc(s, substr: []byte) -> int {
 			return int(s[0] == c)
 		}
 		n := 0
-		for i := 0; i < len(s); i += 1 {
+		i := 0
+		when simd.HAS_HARDWARE_SIMD {
+			c_vec: simd.u8x16 = c
+			p := raw_data(s)
+			for i + SIMD_REG_SIZE_128 <= len(s) {
+				acc: simd.u8x16
+				// Each lane adds 1 per match (`0xff == -1` via subtraction), so up to 255 iterations cannot overflow u8.
+				batch := min((len(s) - i) / SIMD_REG_SIZE_128, 255)
+				for _ in 0..<batch {
+					v := intrinsics.unaligned_load(cast(^simd.u8x16)p[i:])
+					acc -= simd.lanes_eq(v, c_vec)
+					i += SIMD_REG_SIZE_128
+				}
+				n += int(simd.reduce_add_ordered(cast(simd.u16x16)acc))
+			}
+		}
+		for ; i < len(s); i += 1 {
 			if s[i] == c {
 				n += 1
 			}

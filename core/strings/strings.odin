@@ -2025,39 +2025,8 @@ Output:
 
 */
 @(require_results)
-count :: proc(s, substr: string) -> (res: int) #no_bounds_check {
-	if len(substr) == 0 { // special case
-		return rune_count(s) + 1
-	}
-	if len(substr) == 1 {
-		c := substr[0]
-		switch len(s) {
-		case 0:
-			return 0
-		case 1:
-			return int(s[0] == c)
-		}
-		n := 0
-		for i := 0; i < len(s); i += 1 {
-			if s[i] == c {
-				n += 1
-			}
-		}
-		return n
-	}
-
-	// TODO(bill): Use a non-brute for approach
-	n := 0
-	str := s
-	for {
-		i := index(str, substr)
-		if i == -1 {
-			return n
-		}
-		n += 1
-		str = str[i+len(substr):]
-	}
-	return n
+count :: proc(s, substr: string) -> (res: int) {
+	return bytes.count(transmute([]u8)s, transmute([]u8)substr)
 }
 
 /*
@@ -2661,8 +2630,19 @@ Returns:
 - res: The trimmed string as a slice of the original
 */
 @(require_results)
-trim_left_space :: proc(s: string) -> (res: string) {
-	return trim_left_proc(s, is_space)
+trim_left_space :: proc(s: string) -> (res: string) #no_bounds_check {
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		if c == ' ' || (c >= '\t' && c <= '\r') {
+			i += 1
+		} else if c >= utf8.RUNE_SELF {
+			return trim_left_proc(s[i:], is_space)
+		} else {
+			break
+		}
+	}
+	return s[i:]
 }
 
 /*
@@ -2675,8 +2655,19 @@ Returns:
 - res: The trimmed string as a slice of the original
 */
 @(require_results)
-trim_right_space :: proc(s: string) -> (res: string) {
-	return trim_right_proc(s, is_space)
+trim_right_space :: proc(s: string) -> (res: string) #no_bounds_check {
+	i := len(s)
+	for i > 0 {
+		c := s[i-1]
+		if c == ' ' || (c >= '\t' && c <= '\r') {
+			i -= 1
+		} else if c >= utf8.RUNE_SELF {
+			return trim_right_proc(s[:i], is_space)
+		} else {
+			break
+		}
+	}
+	return s[:i]
 }
 
 /*

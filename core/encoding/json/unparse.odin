@@ -59,12 +59,12 @@ _unparse_to_writer :: proc(w: io.Writer, value: Value, opt: ^Marshal_Options) ->
 	case nil, Null:
 		io.write_string(w, "null") or_return
 	case Integer:
-		buf: [40]byte
+		buf: [40]byte = ---
 		s: string
 		if opt.write_uint_as_hex && v >= 0 && (opt.spec == .JSON5 || opt.spec == .MJSON) {
-			s = strconv.write_bits_128(buf[:], u128(v), 16, false, 64, "0123456789abcdef", {.Prefix})
+			s = strconv.write_bits(buf[:], u64(v), 16, false, 64, "0123456789abcdef", {.Prefix})
 		} else {
-			s = strconv.write_bits_128(buf[:], u128(v), 10, true, 64, "0123456789", nil)
+			s = strconv.write_int(buf[:], i64(v), 10)
 		}
 		io.write_string(w, s) or_return
 	case Float:
